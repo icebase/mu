@@ -1,0 +1,32 @@
+syntax = "proto3";
+package v1;
+
+option go_package = "github.com/icebase/mu/proto/v1";
+
+service V2FlyAccessService {
+    // Authenticate the node and durably accept the entire batch before acknowledging it.
+    // Repeated submissions of the same (node_id, batch_id) succeed without inserting duplicates.
+    rpc ReportV2FlyAccess(ReportV2FlyAccessRequest) returns (ReportV2FlyAccessResponse) {}
+}
+
+message ReportV2FlyAccessRequest {
+    string node_id = 1;
+    // Stable across retries of the same batch. Use a new ID for each new batch.
+    string batch_id = 2;
+    repeated V2FlyAccessEvent events = 3;
+}
+
+message ReportV2FlyAccessResponse {}
+
+message V2FlyAccessEvent {
+    // Timestamp of the accepted proxy request, in Unix milliseconds.
+    int64 accepted_at_unix_millis = 1;
+    // The identity in the V2Fly access log, including the #vless suffix when present.
+    string backend_email = 2;
+    // The destination hostname observed by V2Fly, without a port. Omit IP-only targets from domain reports.
+    string destination_domain = 3;
+    // Bytes measured for this event, as opposed to cumulative StatsService counters.
+    // Leave absent when the source only reports an accepted request.
+    optional uint64 uplink_bytes = 4;
+    optional uint64 downlink_bytes = 5;
+}

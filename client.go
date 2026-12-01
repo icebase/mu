@@ -28,6 +28,7 @@ type Client struct {
 	nodeID      string
 	client      pb.MUService
 	nodeMetrics pb.NodeMetricsService
+	v2flyAccess pb.V2FlyAccessService
 	apiDebug    bool
 	observer    RequestObserver
 }
@@ -64,6 +65,7 @@ func NewClient(addr string, token string, nodeID string, options ...ClientOption
 	}
 	c.client = pb.NewMUServiceJSONClient(addr, httpClient, twirp.WithClientPathPrefix(""))
 	c.nodeMetrics = pb.NewNodeMetricsServiceJSONClient(addr, httpClient, twirp.WithClientPathPrefix(""))
+	c.v2flyAccess = pb.NewV2FlyAccessServiceJSONClient(addr, httpClient, twirp.WithClientPathPrefix(""))
 	return c
 }
 

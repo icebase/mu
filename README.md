@@ -150,6 +150,28 @@ also carry runtime statistics and cumulative byte counters by proxy tag.
 The agent retries transient upload failures once using the same batch ID. Batches are kept
 in memory for the attempt and retry, so an outage can leave gaps in the metric history.
 
+### Report V2Fly domain access events
+
+Log shippers can send raw V2Fly access events with `Client.ReportV2FlyAccess`. Mount the
+generated `V2FlyAccessService` Twirp handler with an empty path prefix to serve
+`/v1.V2FlyAccessService/ReportV2FlyAccess`. The client uses `X-Mu-Token` and its configured
+node ID. The MU daemon does not tail or aggregate access logs.
+
+Send one event per accepted request whose destination is a hostname. Include the original
+accept timestamp in Unix milliseconds and the backend email as logged, including `#vless`
+when present. The server can resolve the email to a user and UUID using the node's account
+mapping, then normalize the hostname and aggregate by time, user, and domain. If the
+event source measures bytes for that request, it may include them in the same event.
+An absent byte field means unknown. A present zero means zero measured bytes. Access-log
+entries alone provide no byte counts, and cumulative StatsService counters cannot be
+attributed to individual domains.
+
+Authorize the token for the reported node and validate the batch ID, event timestamps,
+backend emails, and destination hostnames. Persist each batch atomically and deduplicate by
+`(node_id, batch_id)` before acknowledging. A shipper retry must resend the same events with
+the same batch ID. Assign each source event to a single batch so retries cannot inflate
+domain counts.
+
 ### Traces
 
 Every 60-second cycle produces three traces (`App.ping`, `App.syncTraffic`, `App.syncUser`):
