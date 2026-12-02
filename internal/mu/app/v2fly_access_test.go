@@ -715,3 +715,67 @@ func (s *accessStore) snapshot() accessStateData {
 	defer s.mu.Unlock()
 	return cloneAccessState(s.data)
 }
+
+func (f *accessFixture) appendTo(path string, lines ...string) {
+	f.t.Helper()
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer file.Close()
+	if _, err := file.WriteString(strings.Join(lines, "\n") + "\n"); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// The proxy keeps writing to a renamed file until it reopens its log, so an older generation can have
+// a newer modification time than the generation after it.
+func TestAccessCollectorOrdersNumberedGenerationsByNumberNotModTime(t *testing.T) {
+	f := newAccessFixture(t)
+	f.write(accessLine(1, "u1@loxcloud.com", "tcp:a.example:443"))
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.rotate(f.log, f.log+".2")
+	f.write(accessLine(2, "u1@loxcloud.com", "tcp:b.example:443"))
+	f.appendTo(f.log+".2", accessLine(3, "u1@loxcloud.com", "tcp:c.example:443")) // late write to the oldest file
+	f.rotate(f.log, f.log+".1")
+	f.write(accessLine(4, "u1@loxcloud.com", "tcp:d.example:443"))
+	now := time.Now()
+	f.touch(f.log+".1", now.Add(-2*time.Hour))
+	f.touch(f.log+".2", now.Add(-time.Hour)) // newer than .1 although it is the older generation
+	f.open()
+	for range 3 {
+		if err := f.col.runOnce(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := f.domains(), "a.example c.example b.example d.example"; got != want {
+		t.Fatalf("domains = %q, want %q", got, want)
+	}
+}
+
+func TestAccessCollectorOrdersDatedGenerationsByDateNotModTime(t *testing.T) {
+	f := newAccessFixture(t)
+	f.write(accessLine(1, "u1@loxcloud.com", "tcp:a.example:443"))
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.rotate(f.log, f.log+"-20261201")
+	f.write(accessLine(2, "u1@loxcloud.com", "tcp:b.example:443"))
+	f.appendTo(f.log+"-20261201", accessLine(3, "u1@loxcloud.com", "tcp:c.example:443"))
+	f.rotate(f.log, f.log+"-20261202")
+	f.write(accessLine(4, "u1@loxcloud.com", "tcp:d.example:443"))
+	now := time.Now()
+	f.touch(f.log+"-20261202", now.Add(-2*time.Hour))
+	f.touch(f.log+"-20261201", now.Add(-time.Hour))
+	f.open()
+	for range 3 {
+		if err := f.col.runOnce(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := f.domains(), "a.example c.example b.example d.example"; got != want {
+		t.Fatalf("domains = %q, want %q", got, want)
+	}
+}

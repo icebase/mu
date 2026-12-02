@@ -3,6 +3,7 @@ package app
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,6 +33,8 @@ const (
 	accessLineKeep     = 8 << 10
 	accessRotatedQuiet = 5 * time.Second
 	accessMaxSiblings  = 1024
+	// accessMinDateDigits separates date suffixes (20261202) from rotation indexes (1, 2, ... 9999).
+	accessMinDateDigits = 6
 	// accessMaxFuture is how far past the node clock a log timestamp may be. A larger gap means the
 	// timestamp zone is misconfigured; reading on would send batches the server rejects.
 	accessMaxFuture = 5 * time.Minute
@@ -153,6 +157,7 @@ func (c *accessCollector) refused(batch accessBatch, cause error) error {
 }
 
 type accessSource struct {
+	name          string // base name in the log directory
 	file          *os.File
 	info          os.FileInfo
 	device, inode uint64
@@ -169,7 +174,7 @@ func openAccessSource(path string) (*accessSource, error) {
 		_ = file.Close()
 		return nil, err
 	}
-	source := &accessSource{file: file, info: info}
+	source := &accessSource{name: filepath.Base(path), file: file, info: info}
 	source.device, source.inode, source.hasIdentity = fileIdentity(info)
 	return source, nil
 }
@@ -341,8 +346,55 @@ func rotatedName(base, name string) bool {
 	return strings.Trim(suffix[1:], "0123456789.-_") == "" && suffix[1] != '.' && suffix[1] != '-'
 }
 
-// nextRotated finds the oldest rotated file modified no earlier than old that was not read yet.
-// Modification times order generations; the Done list settles ties.
+// generationOrder tells which of two files holds older log lines: negative when a is older, positive
+// when b is older, zero when it cannot tell. Names decide whenever they follow one rotation scheme,
+// because a proxy may keep writing to a renamed file and so skew its modification time:
+//
+//   - small numbers (access.log.1, access.log.2): the higher number is older, as in logrotate;
+//   - dates (access.log-20261202, access.log.2026-12-02): the smaller date is older.
+//
+// Any other combination falls back to modification times.
+func generationOrder(base string, a, b *accessSource) int {
+	sa, sb := strings.TrimPrefix(a.name, base), strings.TrimPrefix(b.name, base)
+	if na, ok := rotationIndex(sa); ok {
+		if nb, ok := rotationIndex(sb); ok && na != nb {
+			return cmp.Compare(nb, na)
+		}
+	}
+	if isRotationDate(sa) && isRotationDate(sb) && len(sa) == len(sb) && sa != sb {
+		return strings.Compare(sa, sb)
+	}
+	return a.info.ModTime().Compare(b.info.ModTime())
+}
+
+// rotationIndex parses ".N" with a short number; longer digit runs are dates, not indexes.
+func rotationIndex(suffix string) (int, bool) {
+	digits, found := strings.CutPrefix(suffix, ".")
+	if !found || digits == "" || len(digits) > 4 || strings.Trim(digits, "0123456789") != "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(digits)
+	return n, err == nil
+}
+
+// isRotationDate reports whether the suffix looks like -20261202, .20261202 or .2026-12-02.
+func isRotationDate(suffix string) bool {
+	if len(suffix) < 7 || (suffix[0] != '.' && suffix[0] != '-') {
+		return false
+	}
+	digits := 0
+	for _, char := range suffix[1:] {
+		switch {
+		case char >= '0' && char <= '9':
+			digits++
+		case char != '-' && char != '.' && char != '_':
+			return false
+		}
+	}
+	return digits >= accessMinDateDigits
+}
+
+// nextRotated finds the oldest rotated file that is newer than old and was not read yet.
 func (c *accessCollector) nextRotated(old *accessSource) *accessSource {
 	directory, base := filepath.Split(c.path)
 	if directory == "" {
@@ -365,13 +417,12 @@ func (c *accessCollector) nextRotated(old *accessSource) *accessSource {
 		if err != nil {
 			continue
 		}
-		id := source.fileID()
 		sameAsOld := source.hasIdentity && source.device == old.device && source.inode == old.inode
-		if sameAsOld || !source.info.Mode().IsRegular() || source.info.ModTime().Before(old.info.ModTime()) || c.store.isDone(id) {
+		if sameAsOld || !source.info.Mode().IsRegular() || generationOrder(base, old, source) > 0 || c.store.isDone(source.fileID()) {
 			source.close()
 			continue
 		}
-		if best == nil || source.info.ModTime().Before(best.info.ModTime()) {
+		if best == nil || generationOrder(base, source, best) < 0 {
 			if best != nil {
 				best.close()
 			}

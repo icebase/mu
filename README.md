@@ -204,9 +204,11 @@ mu; in Docker mount the log directory read-only. V2Fly timestamps carry no zone,
   a rename-style rotation (for example `access.log` to `access.log.1` followed by a reopen), mu finds
   the renamed file by inode and reads the rest of it once it has been idle for five seconds. If the log
   rotated more than once while mu was not looking, mu then reads the other rotated files next to the
-  log (names such as `access.log.1`, `access.log-20261202`; not `.gz` or `.bak`) oldest first by
-  modification time, remembering the last 32 files it finished so none is read twice, and finally the
-  current file. While the successor file is missing (a rotation in progress or undone) the cursor stays
+  log (names such as `access.log.1`, `access.log-20261202`; not `.gz` or `.bak`) oldest first,
+  and finally the current file. The order comes from the names, not modification times, because the
+  proxy may keep writing to a renamed file: a higher index is older (`.2` before `.1`) and an earlier
+  date is older; other names fall back to modification times. mu remembers the last 32 files it
+  finished so none is read twice. While the successor file is missing (a rotation in progress or undone) the cursor stays
   on the old file, so nothing is counted twice. If the file was truncated in place (`copytruncate`) or
   the rotated file is already gone, mu restarts from the beginning of the current file and counts
   `mu_v2fly_access_log_resets_total`; lines written to a truncated file before mu read them cannot be
