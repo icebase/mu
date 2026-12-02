@@ -160,7 +160,7 @@ func NormalizeAccessDomain(host string) (string, bool) {
 		}
 		for i := 0; i < len(label); i++ {
 			char := label[i]
-			if !(char >= 'a' && char <= 'z' || char >= '0' && char <= '9' || char == '-' || char == '_') {
+			if (char < 'a' || char > 'z') && (char < '0' || char > '9') && char != '-' && char != '_' {
 				return "", false
 			}
 		}
