@@ -35,6 +35,10 @@ func TestParseAccessLine(t *testing.T) {
 		{name: "ipv6 destination", line: "2026/12/02 21:56:03 from 1.1.1.1:1 accepted tcp:[2001:db8::1]:443 [proxy] email: a@b", skip: AccessSkipIP},
 		{name: "no email", line: "2026/12/02 21:56:03 from 1.1.1.1:1 accepted tcp:example.org:443 [proxy]", skip: AccessSkipNoEmail},
 		{name: "rejected", line: "2026/12/02 21:56:03 from 1.1.1.1:1 rejected tcp:example.org:443", skip: AccessSkipRejected},
+		{name: "invalid ipv4 is not a domain", line: "2026/12/02 21:56:03 from 1.1.1.1:1 accepted tcp:256.1.1.1:443 email: a@b", skip: AccessSkipDomain},
+		{name: "five dotted numbers", line: "2026/12/02 21:56:03 from 1.1.1.1:1 accepted tcp:1.2.3.4.5:443 email: a@b", skip: AccessSkipDomain},
+		{name: "numeric top-level label", line: "2026/12/02 21:56:03 from 1.1.1.1:1 accepted tcp:foo.123:443 email: a@b", skip: AccessSkipDomain},
+		{name: "single numeric label", line: "2026/12/02 21:56:03 from 1.1.1.1:1 accepted tcp:12345:443 email: a@b", skip: AccessSkipDomain},
 		{name: "unicode host", line: "2026/12/02 21:56:03 from 1.1.1.1:1 accepted tcp:例え.jp:443 email: a@b", skip: AccessSkipDomain},
 		{name: "unix destination", line: "2026/12/02 21:56:03 from 1.1.1.1:1 accepted unix:/run/x.sock email: a@b", skip: AccessSkipNonTCPUDP},
 		{name: "garbage", line: "[Info] app/dispatcher: sniffing", skip: AccessSkipMalformed},
@@ -67,12 +71,12 @@ func TestParseAccessLine(t *testing.T) {
 }
 
 func TestNormalizeAccessDomain(t *testing.T) {
-	for host, want := range map[string]string{"Example.COM": "example.com", "a.b-c.d_e.": "a.b-c.d_e", "localhost": "localhost"} {
+	for host, want := range map[string]string{"Example.COM": "example.com", "a.b-c.d_e.": "a.b-c.d_e", "localhost": "localhost", "123.example.com": "123.example.com", "foo.co1": "foo.co1", "a.b2": "a.b2"} {
 		if got, ok := NormalizeAccessDomain(host); !ok || got != want {
 			t.Errorf("%q = %q, %v; want %q", host, got, ok, want)
 		}
 	}
-	for _, host := range []string{"", ".", "a..b", "1.2.3.4", "::1", "-", "-a.com", "a-.com", "a b", "é.com", strings.Repeat("a", 64) + ".com", strings.Repeat("a.", 130)} {
+	for _, host := range []string{"", ".", "a..b", "1.2.3.4", "::1", "-", "-a.com", "a-.com", "a b", "é.com", "256.1.1.1", "1.2.3.4.5", "foo.123", "foo.123.", "123", "1e3.4", strings.Repeat("a", 64) + ".com", strings.Repeat("a.", 130)} {
 		if got, ok := NormalizeAccessDomain(host); ok {
 			t.Errorf("%q accepted as %q", host, got)
 		}

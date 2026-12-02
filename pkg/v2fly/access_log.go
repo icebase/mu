@@ -154,7 +154,13 @@ func NormalizeAccessDomain(host string) (string, bool) {
 	if host == "" || len(host) > 253 || net.ParseIP(host) != nil {
 		return "", false
 	}
-	for _, label := range strings.Split(host, ".") {
+	labels := strings.Split(host, ".")
+	// The server rejects a numeric top-level label (RFC 3696), as in 256.1.1.1 or foo.123. Sending one
+	// would make it refuse, and every event it was batched with would have to be split and resent.
+	if allDigits(labels[len(labels)-1]) {
+		return "", false
+	}
+	for _, label := range labels {
 		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return "", false
 		}
@@ -166,4 +172,13 @@ func NormalizeAccessDomain(host string) (string, bool) {
 		}
 	}
 	return host, true
+}
+
+func allDigits(label string) bool {
+	for i := 0; i < len(label); i++ {
+		if label[i] < '0' || label[i] > '9' {
+			return false
+		}
+	}
+	return label != ""
 }
