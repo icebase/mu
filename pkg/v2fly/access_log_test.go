@@ -45,6 +45,9 @@ func TestParseAccessLine(t *testing.T) {
 			line: "2026/12/02 21:56:03 from 1.1.1.1:1 accepted tcp:evil.com email: victim@loxcloud.com:443 [proxy] email: attacker@loxcloud.com",
 			skip: AccessSkipMalformed,
 		},
+		{name: "foreign hash in identity", line: "2026/12/02 21:56:03 from 1.1.1.1:1 accepted tcp:example.org:443 email: a#b@x", skip: AccessSkipMalformed},
+		{name: "vless suffix any case", line: "2026/12/02 21:56:03 from 1.1.1.1:1 accepted tcp:example.org:443 email: A@x#VLESS", email: "A@x#VLESS", domain: "example.org", millis: time.Date(2026, 12, 2, 21, 56, 3, 0, zone).UnixMilli()},
+		{name: "before the server's earliest time", line: "2019/12/02 21:56:03 from 1.1.1.1:1 accepted tcp:example.org:443 email: a@b", skip: AccessSkipTime},
 		{name: "overlong", line: "2026/12/02 21:56:03 from 1.1.1.1:1 accepted tcp:" + strings.Repeat("a", 5000) + ":443 email: a@b", skip: AccessSkipMalformed},
 	}
 	for _, test := range tests {

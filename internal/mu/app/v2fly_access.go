@@ -32,7 +32,12 @@ const (
 	accessLineKeep     = 8 << 10
 	accessRotatedQuiet = 5 * time.Second
 	accessMaxSiblings  = 1024
+	// accessMaxFuture is how far past the node clock a log timestamp may be. A larger gap means the
+	// timestamp zone is misconfigured; reading on would send batches the server rejects.
+	accessMaxFuture = 5 * time.Minute
 )
+
+var errAccessFuture = errors.New("access log timestamps are ahead of the node clock; check MU_V2FLY_ACCESS_LOG_TIMEZONE")
 
 type accessReporter interface {
 	ReportV2FlyAccess(context.Context, *pb.ReportV2FlyAccessRequest) (*pb.ReportV2FlyAccessResponse, error)
@@ -49,12 +54,13 @@ type accessCollector struct {
 	quiet    time.Duration
 	maxBatch int
 	budget   int64
+	now      func() time.Time
 }
 
 func newAccessCollector(path string, loc *time.Location, store *accessStore, client accessReporter) *accessCollector {
 	return &accessCollector{
 		path: path, loc: loc, store: store, client: client,
-		newID: uuid.NewString, quiet: accessRotatedQuiet, maxBatch: accessBatchEvents, budget: accessReadBudget,
+		newID: uuid.NewString, quiet: accessRotatedQuiet, maxBatch: accessBatchEvents, budget: accessReadBudget, now: time.Now,
 	}
 }
 
@@ -341,9 +347,13 @@ func (c *accessCollector) consume(src *accessSource, offset int64, final bool, a
 			}
 			break
 		}
+		event, skip := v2fly.ParseAccessLine(string(line), c.loc)
+		if skip == v2fly.AccessOK && event.AcceptedAt.After(c.now().Add(accessMaxFuture)) {
+			// Stop before this line so nothing is skipped or dropped; the cursor stays put until fixed.
+			return false, errors.Join(errAccessFuture, commit(false))
+		}
 		position += int64(consumed)
 		*budget -= int64(consumed)
-		event, skip := v2fly.ParseAccessLine(string(line), c.loc)
 		if skip != v2fly.AccessOK {
 			metrics.AccessLinesSkipped.WithLabelValues(string(skip)).Inc()
 			continue

@@ -40,10 +40,13 @@ const (
 var accessLine = regexp.MustCompile(
 	`^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?) (?:from )?(\S+) (\S+) (\S+)(?: \[([^\]\s][^\]]*)\])?(?: email: (\S+))?$`)
 
+// minAccessTimeMillis is the oldest timestamp the MU Server accepts (2020-01-01 UTC).
+const minAccessTimeMillis = 1577836800000
+
 const (
 	accessTimeLayout = "2006/01/02 15:04:05"
 	maxAccessLine    = 4096
-	maxEmailLength   = 256
+	maxEmailLength   = 128
 )
 
 // ParseAccessLine reads one V2Fly access-log line. It returns an event only for accepted
@@ -67,7 +70,8 @@ func ParseAccessLine(line string, loc *time.Location) (AccessEvent, AccessSkip) 
 	if email == "" {
 		return AccessEvent{}, AccessSkipNoEmail
 	}
-	if len(email) > maxEmailLength {
+	// "#vless" is the only '#' V2Fly identities carry; the MU Server rejects anything else.
+	if len(email) > maxEmailLength || strings.Contains(strings.TrimSuffix(strings.ToLower(email), "#vless"), "#") {
 		return AccessEvent{}, AccessSkipMalformed
 	}
 	if loc == nil {
@@ -83,6 +87,9 @@ func ParseAccessLine(line string, loc *time.Location) (AccessEvent, AccessSkip) 
 			return AccessEvent{}, AccessSkipTime
 		}
 		accepted = accepted.Add(time.Duration(nanos))
+	}
+	if accepted.UnixMilli() < minAccessTimeMillis {
+		return AccessEvent{}, AccessSkipTime
 	}
 	host, skip := destinationHost(destination)
 	if skip != AccessOK {

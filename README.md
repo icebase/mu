@@ -187,6 +187,10 @@ mu; in Docker mount the log directory read-only. V2Fly timestamps carry no zone,
   including `#vless`. IP destinations, rejected requests and lines that do not match the access-log
   grammar are skipped and counted in `mu_v2fly_access_lines_skipped_total{reason}`. The grammar is
   strict, so a client-chosen hostname cannot forge another user's identity. Byte fields stay empty.
+- **Timestamps.** A timestamp more than five minutes ahead of the node clock means the zone is
+  wrong. mu then stops before that line with an error that names `MU_V2FLY_ACCESS_LOG_TIMEZONE`,
+  keeping the cursor, so nothing is skipped or sent with wrong times. Lines older than 2020-01-01 and
+  identities longer than 128 bytes or with a `#` other than a trailing `#vless` are skipped.
 - **Hostnames.** Lower-cased, one trailing dot removed, ASCII labels only. Anything else is skipped as
   `invalid_domain`. The MU Server applies the same rules.
 - **Durability.** The log cursor and unsent batches live together in `<MU_STATE_FILE>.v2fly-access`

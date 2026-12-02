@@ -115,7 +115,7 @@ func (f *accessFixture) write(lines ...string) {
 }
 
 func accessLine(second int, email, destination string) string {
-	return fmt.Sprintf("2026/12/02 21:56:%02d from tcp:203.0.113.9:5000 accepted %s [proxy] email: %s\n", second, destination, email)
+	return fmt.Sprintf("2026/12/01 21:56:%02d from tcp:203.0.113.9:5000 accepted %s [proxy] email: %s\n", second, destination, email)
 }
 
 func (f *accessFixture) events() []string {
@@ -140,7 +140,7 @@ func TestAccessCollectorReportsDomainEventsOnly(t *testing.T) {
 	if err := f.col.runOnce(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	stamp := time.Date(2026, 12, 2, 21, 56, 0, 0, time.UTC).UnixMilli()
+	stamp := time.Date(2026, 12, 1, 21, 56, 0, 0, time.UTC).UnixMilli()
 	want := []string{
 		fmt.Sprintf("%d u1@loxcloud.com example.com", stamp+1000),
 		fmt.Sprintf("%d u2@loxcloud.com#vless cdn.example.net", stamp+3000),
@@ -448,5 +448,24 @@ func TestAppReportsAccessLogEndToEnd(t *testing.T) {
 	}
 	if event := server.received[1].Events[0]; event.BackendEmail != "u1@loxcloud.com#vless" || event.DestinationDomain != "example.com" {
 		t.Fatalf("unexpected event %v", event)
+	}
+}
+
+func TestAccessCollectorRefusesTimestampsFromTheFuture(t *testing.T) {
+	f := newAccessFixture(t)
+	f.write(accessLine(1, "u1@loxcloud.com", "tcp:a.example:443"))
+	// The log is written in UTC but read as UTC-8: every event looks eight hours ahead.
+	f.col.now = func() time.Time { return time.Date(2026, 12, 1, 21, 56, 0, 0, time.UTC).Add(-8 * time.Hour) }
+	f.write(accessLine(2, "u1@loxcloud.com", "tcp:b.example:443"))
+	err := f.col.runOnce(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "MU_V2FLY_ACCESS_LOG_TIMEZONE") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(f.server.received) != 0 || f.store.snapshot().Cursor != nil {
+		t.Fatal("misconfigured timestamps must neither be reported nor skipped")
+	}
+	f.col.now = func() time.Time { return time.Date(2026, 12, 1, 21, 57, 0, 0, time.UTC) }
+	if err := f.col.runOnce(t.Context()); err != nil || f.server.total() != 2 {
+		t.Fatalf("after fixing the clock: err=%v total=%d", err, f.server.total())
 	}
 }
