@@ -202,16 +202,24 @@ mu; in Docker mount the log directory read-only. V2Fly timestamps carry no zone,
 - **First start.** Reading starts at the beginning of the log, so existing history is reported too.
 - **Rotation.** The cursor remembers the file's device, inode and a hash of its first 256 bytes. After
   a rename-style rotation (for example `access.log` to `access.log.1` followed by a reopen), mu finds
-  the renamed sibling by inode, reads the rest of it once it has been idle for five seconds, then
-  continues with the new file. If the file was truncated in place (`copytruncate`) or the rotated
-  file is already gone, mu restarts from the beginning of the current file and counts
+  the renamed file by inode and reads the rest of it once it has been idle for five seconds. If the log
+  rotated more than once while mu was not looking, mu then reads the other rotated files next to the
+  log (names such as `access.log.1`, `access.log-20261202`; not `.gz` or `.bak`) oldest first by
+  modification time, remembering the last 32 files it finished so none is read twice, and finally the
+  current file. While the successor file is missing (a rotation in progress or undone) the cursor stays
+  on the old file, so nothing is counted twice. If the file was truncated in place (`copytruncate`) or
+  the rotated file is already gone, mu restarts from the beginning of the current file and counts
   `mu_v2fly_access_log_resets_total`; lines written to a truncated file before mu read them cannot be
   recovered, so prefer rename-based rotation and a quick V2Fly reopen.
 - **Backlog.** The outbox holds up to 100,000 events. When full mu stops reading, so the cursor never
   moves past unsent events. Watch `mu_v2fly_access_outbox_events`.
-- **Permanent rejection.** If the server answers `invalid_argument`, the batch is dropped, logged with
-  its ID and counted in `mu_v2fly_access_batches_rejected_total`, so one bad batch cannot block the
-  rest. Authentication, permission and availability errors are retried forever.
+- **Permanent rejection.** The server stores a batch whole or not at all, so an `invalid_argument`
+  answer means nothing in that batch was stored. mu splits the batch in halves and resends them under
+  new batch IDs, repeating until only the invalid events remain, so one bad event never costs the valid
+  ones. An event refused on its own is logged, counted in `mu_v2fly_access_events_quarantined_total`
+  and kept (newest 1,000) in the `Quarantined` list of the state file for manual recovery; refused
+  responses are counted in `mu_v2fly_access_batches_rejected_total`. Authentication, permission and
+  availability errors are retried forever.
 
 ### Traces
 

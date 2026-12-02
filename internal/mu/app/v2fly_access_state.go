@@ -5,7 +5,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
+
+	"github.com/google/uuid"
 )
 
 const (
@@ -14,6 +17,11 @@ const (
 	// the log cursor stops advancing instead of dropping events.
 	maxAccessPendingEvents = 100000
 	maxAccessStateBytes    = 64 << 20
+	// maxAccessDone remembers the most recent fully read files so a tie in modification times can
+	// never make the collector read a rotated generation twice.
+	maxAccessDone = 32
+	// maxAccessQuarantined keeps the newest events the server refused one by one, for manual recovery.
+	maxAccessQuarantined = 1000
 )
 
 // accessCursor identifies the position reached in the V2Fly access log. The device and inode
@@ -25,6 +33,13 @@ type accessCursor struct {
 	Offset     int64
 	PrefixLen  int
 	PrefixHash string
+}
+
+// accessFileID identifies a fully read file. Size and modification time guard against inode reuse.
+type accessFileID struct {
+	Device, Inode uint64
+	Size          int64
+	ModTimeNanos  int64
 }
 
 type accessEvent struct {
@@ -46,8 +61,12 @@ type accessStateData struct {
 	LogPath string
 	Cursor  *accessCursor
 	Pending []accessBatch
-	// Rejected counts batches the server permanently refused as invalid. They are dropped so a
-	// single bad batch cannot block every later one.
+	// Done lists the newest files read to their end, oldest first.
+	Done []accessFileID
+	// Quarantined holds the newest events the server refused even when sent alone. A batch the
+	// server refuses is committed nowhere, so it is split until only the invalid events remain.
+	Quarantined []accessEvent
+	// Rejected counts every event moved to Quarantined, including ones that no longer fit the list.
 	Rejected int64
 }
 
@@ -121,6 +140,9 @@ func validateAccessState(data accessStateData) error {
 	if cursor := data.Cursor; cursor != nil && (cursor.Offset < 0 || cursor.PrefixLen < 0 || int64(cursor.PrefixLen) > cursor.Offset) {
 		return invalid
 	}
+	if len(data.Done) > maxAccessDone || len(data.Quarantined) > maxAccessQuarantined || data.Rejected < 0 {
+		return invalid
+	}
 	count := 0
 	seen := make(map[string]struct{}, len(data.Pending))
 	for _, batch := range data.Pending {
@@ -182,12 +204,6 @@ func (s *accessStore) update(change func(*accessStateData) error) error {
 	return err
 }
 
-func (s *accessStore) snapshot() accessStateData {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return cloneAccessState(s.data)
-}
-
 func (s *accessStore) pendingEvents() (batches, events int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -203,6 +219,8 @@ func cloneAccessState(data accessStateData) accessStateData {
 		cursor := *data.Cursor
 		clone.Cursor = &cursor
 	}
+	clone.Done = append([]accessFileID(nil), data.Done...)
+	clone.Quarantined = append([]accessEvent(nil), data.Quarantined...)
 	clone.Pending = make([]accessBatch, len(data.Pending))
 	for i, batch := range data.Pending {
 		clone.Pending[i] = accessBatch{ID: batch.ID, Events: append([]accessEvent(nil), batch.Events...)}
@@ -221,16 +239,91 @@ func (s *accessStore) firstPending() (accessBatch, bool) {
 	return accessBatch{ID: batch.ID, Events: append([]accessEvent(nil), batch.Events...)}, true
 }
 
-// finishFirst removes the oldest batch once the server acknowledged it, or permanently rejected it.
-func (s *accessStore) finishFirst(id string, rejected bool) error {
+// cursor returns a copy of the log cursor without copying the outbox.
+func (s *accessStore) cursor() *accessCursor {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.data.Cursor == nil {
+		return nil
+	}
+	cursor := *s.data.Cursor
+	return &cursor
+}
+
+// isDone reports whether the file was already read to its end.
+func (s *accessStore) isDone(id accessFileID) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Contains(s.data.Done, id)
+}
+
+// commitRead moves the cursor past lines that produced events and queues those events as one new
+// batch, in a single write. A full outbox refuses the write, so the cursor never passes unsent events.
+func (s *accessStore) commitRead(next *accessCursor, events []accessEvent, done *accessFileID) error {
+	return s.update(func(data *accessStateData) error {
+		if len(events) > 0 {
+			pending := len(events)
+			for _, batch := range data.Pending {
+				pending += len(batch.Events)
+			}
+			if pending > maxAccessPendingEvents {
+				return errors.New("access outbox is full; the log cursor has not advanced")
+			}
+			data.Pending = append(data.Pending, accessBatch{ID: uuid.NewString(), Events: events})
+		}
+		data.Cursor = next
+		if done != nil {
+			data.Done = append(data.Done, *done)
+			if extra := len(data.Done) - maxAccessDone; extra > 0 {
+				data.Done = data.Done[extra:]
+			}
+		}
+		return nil
+	})
+}
+
+// acknowledgeFirst removes the oldest batch once the server acknowledged it.
+func (s *accessStore) acknowledgeFirst(id string) error {
 	return s.update(func(data *accessStateData) error {
 		if len(data.Pending) == 0 || data.Pending[0].ID != id {
 			return errors.New("access outbox head changed")
 		}
 		data.Pending = data.Pending[1:]
-		if rejected {
-			data.Rejected++
+		return nil
+	})
+}
+
+// splitFirst replaces a batch the server refused with two smaller ones. The server commits whole
+// batches or nothing, so none of its events were stored and regrouping them cannot double count.
+func (s *accessStore) splitFirst(id string) error {
+	return s.update(func(data *accessStateData) error {
+		if len(data.Pending) == 0 || data.Pending[0].ID != id || len(data.Pending[0].Events) < 2 {
+			return errors.New("access outbox head changed")
 		}
+		events := data.Pending[0].Events
+		half := len(events) / 2
+		pending := make([]accessBatch, 0, len(data.Pending)+1)
+		pending = append(pending,
+			accessBatch{ID: uuid.NewString(), Events: events[:half:half]},
+			accessBatch{ID: uuid.NewString(), Events: events[half:]},
+		)
+		data.Pending = append(pending, data.Pending[1:]...)
+		return nil
+	})
+}
+
+// quarantineFirst moves a single refused event out of the outbox so it cannot block later batches.
+func (s *accessStore) quarantineFirst(id string) error {
+	return s.update(func(data *accessStateData) error {
+		if len(data.Pending) == 0 || data.Pending[0].ID != id || len(data.Pending[0].Events) != 1 {
+			return errors.New("access outbox head changed")
+		}
+		data.Quarantined = append(data.Quarantined, data.Pending[0].Events...)
+		if extra := len(data.Quarantined) - maxAccessQuarantined; extra > 0 {
+			data.Quarantined = data.Quarantined[extra:]
+		}
+		data.Rejected++
+		data.Pending = data.Pending[1:]
 		return nil
 	})
 }

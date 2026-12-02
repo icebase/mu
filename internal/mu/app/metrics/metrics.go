@@ -192,7 +192,14 @@ var (
 	AccessBatchesRejected = promauto.NewCounter(
 		prometheus.CounterOpts{
 			Name: "mu_v2fly_access_batches_rejected_total",
-			Help: "Access batches the MU Server refused as invalid and that were dropped",
+			Help: "Responses in which the MU Server refused an access batch as invalid; the batch is split to isolate the invalid events",
+		},
+	)
+
+	AccessEventsQuarantined = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "mu_v2fly_access_events_quarantined_total",
+			Help: "Events the MU Server refused even when sent alone, kept in the access state file",
 		},
 	)
 

@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/icebase/mu"
 	"github.com/icebase/mu/internal/mu/app/metrics"
 	"github.com/icebase/mu/pkg/v2fly"
@@ -50,7 +49,6 @@ type accessCollector struct {
 	loc      *time.Location
 	store    *accessStore
 	client   accessReporter
-	newID    func() string
 	quiet    time.Duration
 	maxBatch int
 	budget   int64
@@ -60,7 +58,7 @@ type accessCollector struct {
 func newAccessCollector(path string, loc *time.Location, store *accessStore, client accessReporter) *accessCollector {
 	return &accessCollector{
 		path: path, loc: loc, store: store, client: client,
-		newID: uuid.NewString, quiet: accessRotatedQuiet, maxBatch: accessBatchEvents, budget: accessReadBudget, now: time.Now,
+		quiet: accessRotatedQuiet, maxBatch: accessBatchEvents, budget: accessReadBudget, now: time.Now,
 	}
 }
 
@@ -124,20 +122,34 @@ func (c *accessCollector) flush(ctx context.Context) error {
 			if mu.ErrorCode(err) != twirp.InvalidArgument {
 				return err
 			}
-			// A permanent refusal would otherwise block every later batch.
-			slog.Error("MU Server rejected a V2Fly access batch as invalid; dropping it",
-				"batch_id", batch.ID, "events", len(batch.Events), "error", err)
-			metrics.AccessBatchesRejected.Inc()
-			if err := c.store.finishFirst(batch.ID, true); err != nil {
+			if err := c.refused(batch, err); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := c.store.finishFirst(batch.ID, false); err != nil {
+		if err := c.store.acknowledgeFirst(batch.ID); err != nil {
 			return err
 		}
 		metrics.AccessEventsReported.Add(float64(len(batch.Events)))
 	}
+}
+
+// refused handles `invalid_argument`. The server stores a batch whole or not at all, so a refusal
+// stored nothing: the batch is split and each half sent again, which isolates the invalid events
+// while every valid one is still delivered. An event refused on its own is kept in the state file
+// (see accessStateData.Quarantined) instead of blocking the queue or being silently deleted.
+func (c *accessCollector) refused(batch accessBatch, cause error) error {
+	metrics.AccessBatchesRejected.Inc()
+	if len(batch.Events) > 1 {
+		slog.Warn("MU Server refused a V2Fly access batch as invalid; splitting it to isolate the invalid events",
+			"batch_id", batch.ID, "events", len(batch.Events), "error", cause)
+		return c.store.splitFirst(batch.ID)
+	}
+	event := batch.Events[0]
+	slog.Error("MU Server refused a single V2Fly access event as invalid; quarantined in the access state file",
+		"batch_id", batch.ID, "accepted_at_unix_millis", event.AcceptedAtUnixMillis, "domain", event.Domain, "error", cause)
+	metrics.AccessEventsQuarantined.Inc()
+	return c.store.quarantineFirst(batch.ID)
 }
 
 type accessSource struct {
@@ -163,6 +175,10 @@ func openAccessSource(path string) (*accessSource, error) {
 }
 
 func (s *accessSource) close() { _ = s.file.Close() }
+
+func (s *accessSource) fileID() accessFileID {
+	return accessFileID{Device: s.device, Inode: s.inode, Size: s.info.Size(), ModTimeNanos: s.info.ModTime().UnixNano()}
+}
 
 func (s *accessSource) prefix(offset int64) (int, string, error) {
 	n := int(min(offset, accessPrefixLen))
@@ -243,14 +259,15 @@ func (c *accessCollector) collect() (more bool, err error) {
 	if current != nil {
 		defer current.close()
 	}
-	cursor := c.store.snapshot().Cursor
+	cursor := c.store.cursor()
 	budget := c.budget
-	if cursor != nil && (current == nil || !current.continues(cursor)) {
-		more, resume, err := c.finishRotated(cursor, current, &budget)
-		if err != nil || more || !resume {
+	// Walk every rotated generation, oldest first, until the cursor is on the current file.
+	for cursor != nil && (current == nil || !current.continues(cursor)) {
+		more, moved, err := c.finishRotated(cursor, current, &budget)
+		if err != nil || more || !moved {
 			return more, err
 		}
-		cursor = c.store.snapshot().Cursor
+		cursor = c.store.cursor()
 	}
 	if current == nil {
 		return false, nil
@@ -263,9 +280,11 @@ func (c *accessCollector) collect() (more bool, err error) {
 	return !done, err
 }
 
-// finishRotated reads what remains of a file that was rotated away and moves the cursor to the
-// start of the current file. more reports unfinished work, resume that the main read may proceed.
-func (c *accessCollector) finishRotated(cursor *accessCursor, current *accessSource, budget *int64) (more, resume bool, err error) {
+// finishRotated reads what remains of the file the cursor points at, which is no longer at the
+// log path, then moves the cursor to the next generation: the oldest unread rotated file or, when
+// there is none, the current file. more reports unfinished work; moved reports that the cursor
+// now points at a different file (or was reset), so the caller should look again.
+func (c *accessCollector) finishRotated(cursor *accessCursor, current *accessSource, budget *int64) (more, moved bool, err error) {
 	old := c.findRotated(cursor)
 	if old == nil {
 		// Same file truncated or replaced, or the rotated file is gone: start the new file from its beginning.
@@ -281,11 +300,16 @@ func (c *accessCollector) finishRotated(cursor *accessCursor, current *accessSou
 	if time.Since(old.info.ModTime()) < c.quiet {
 		return false, false, nil
 	}
-	var next *accessCursor
-	if current != nil {
-		if next, err = current.cursorAt(0); err != nil {
-			return false, false, err
-		}
+	next, err := c.successor(old, current)
+	if err != nil {
+		return false, false, err
+	}
+	if next == nil {
+		// Nothing to move on to yet, for example while the log is being rotated and the new file is
+		// missing. Keep the cursor on the old file at the end of what was read: if the rotation is
+		// undone, reading resumes there instead of starting over and counting events twice.
+		done, err := c.consume(old, cursor.Offset, false, nil, budget)
+		return !done, false, err
 	}
 	done, err := c.consume(old, cursor.Offset, true, next, budget)
 	if err != nil {
@@ -294,8 +318,73 @@ func (c *accessCollector) finishRotated(cursor *accessCursor, current *accessSou
 	return !done, done, nil
 }
 
+// successor returns the cursor for the file that follows old: the oldest unread rotated sibling,
+// otherwise the current file, otherwise nil.
+func (c *accessCollector) successor(old, current *accessSource) (*accessCursor, error) {
+	if sibling := c.nextRotated(old); sibling != nil {
+		defer sibling.close()
+		return sibling.cursorAt(0)
+	}
+	if current != nil {
+		return current.cursorAt(0)
+	}
+	return nil, nil
+}
+
+// rotatedName matches names such as access.log.1, access.log-20261202 or access.log.2026-12-02,
+// and not copies, backups or compressed files.
+func rotatedName(base, name string) bool {
+	suffix, found := strings.CutPrefix(name, base)
+	if !found || len(suffix) < 2 || (suffix[0] != '.' && suffix[0] != '-') {
+		return false
+	}
+	return strings.Trim(suffix[1:], "0123456789.-_") == "" && suffix[1] != '.' && suffix[1] != '-'
+}
+
+// nextRotated finds the oldest rotated file modified no earlier than old that was not read yet.
+// Modification times order generations; the Done list settles ties.
+func (c *accessCollector) nextRotated(old *accessSource) *accessSource {
+	directory, base := filepath.Split(c.path)
+	if directory == "" {
+		directory = "."
+	}
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return nil
+	}
+	var best *accessSource
+	scanned := 0
+	for _, entry := range entries {
+		if !rotatedName(base, entry.Name()) {
+			continue
+		}
+		if scanned++; scanned > accessMaxSiblings {
+			break
+		}
+		source, err := openAccessSource(filepath.Join(directory, entry.Name()))
+		if err != nil {
+			continue
+		}
+		id := source.fileID()
+		sameAsOld := source.hasIdentity && source.device == old.device && source.inode == old.inode
+		if sameAsOld || !source.info.Mode().IsRegular() || source.info.ModTime().Before(old.info.ModTime()) || c.store.isDone(id) {
+			source.close()
+			continue
+		}
+		if best == nil || source.info.ModTime().Before(best.info.ModTime()) {
+			if best != nil {
+				best.close()
+			}
+			best = source
+			continue
+		}
+		source.close()
+	}
+	return best
+}
+
 // consume reads src from offset. When final is set the file will not grow, so a last line without
-// a newline counts and the cursor moves to after once the end is reached.
+// a newline counts and the cursor moves to after once the end is reached; src is then recorded as done.
 func (c *accessCollector) consume(src *accessSource, offset int64, final bool, after *accessCursor, budget *int64) (bool, error) {
 	info, err := src.file.Stat()
 	if err != nil {
@@ -315,21 +404,12 @@ func (c *accessCollector) consume(src *accessSource, offset int64, final bool, a
 				return err
 			}
 		}
-		err := c.store.update(func(data *accessStateData) error {
-			if len(events) > 0 {
-				pending := len(events)
-				for _, batch := range data.Pending {
-					pending += len(batch.Events)
-				}
-				if pending > maxAccessPendingEvents {
-					return errors.New("access outbox is full; the log cursor has not advanced")
-				}
-				data.Pending = append(data.Pending, accessBatch{ID: c.newID(), Events: events})
-			}
-			data.Cursor = next
-			return nil
-		})
-		if err != nil {
+		var done *accessFileID
+		if end && final {
+			id := src.fileID()
+			done = &id
+		}
+		if err := c.store.commitRead(next, events, done); err != nil {
 			return err
 		}
 		metrics.AccessEventsCollected.Add(float64(len(events)))

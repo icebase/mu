@@ -1,9 +1,11 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +18,7 @@ import (
 	"github.com/icebase/mu"
 	pb "github.com/icebase/mu/proto/v1"
 	"github.com/twitchtv/twirp"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 // scriptedAccessServer stands in for the MU Server. Each call consumes one scripted outcome;
@@ -25,12 +28,19 @@ type scriptedAccessServer struct {
 	script   []string
 	received []*pb.ReportV2FlyAccessRequest
 	accepted map[string]int // events counted once per batch ID, as a deduplicating server would
+	// refuse makes the server reject, as invalid and without storing anything, any batch with this domain.
+	refuse string
 }
 
 func (s *scriptedAccessServer) ReportV2FlyAccess(_ context.Context, req *pb.ReportV2FlyAccessRequest) (*pb.ReportV2FlyAccessResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.received = append(s.received, req)
+	for _, event := range req.GetEvents() {
+		if s.refuse != "" && event.GetDestinationDomain() == s.refuse {
+			return nil, twirp.InvalidArgumentError("events", "refused")
+		}
+	}
 	outcome := "ok"
 	if len(s.script) > 0 {
 		outcome, s.script = s.script[0], s.script[1:]
@@ -468,4 +478,240 @@ func TestAccessCollectorRefusesTimestampsFromTheFuture(t *testing.T) {
 	if err := f.col.runOnce(t.Context()); err != nil || f.server.total() != 2 {
 		t.Fatalf("after fixing the clock: err=%v total=%d", err, f.server.total())
 	}
+}
+
+func (f *accessFixture) rotate(from, to string) {
+	f.t.Helper()
+	if err := os.Rename(from, to); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *accessFixture) touch(path string, at time.Time) {
+	f.t.Helper()
+	if err := os.Chtimes(path, at, at); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *accessFixture) domains() string {
+	var domains []string
+	for _, event := range f.events() {
+		domains = append(domains, strings.Fields(event)[2])
+	}
+	return strings.Join(domains, " ")
+}
+
+func TestAccessCollectorReadsEveryGenerationAfterTwoRotations(t *testing.T) {
+	f := newAccessFixture(t)
+	f.write(accessLine(1, "u1@loxcloud.com", "tcp:gen1.example:443"))
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// The collector is stopped while the log rotates twice: access.log -> .1 -> .2.
+	base := time.Now().Add(-time.Hour)
+	f.write(accessLine(2, "u1@loxcloud.com", "tcp:gen1-tail.example:443"))
+	f.touch(f.log, base)
+	f.rotate(f.log, f.log+".1")
+	f.write(accessLine(3, "u1@loxcloud.com", "tcp:gen2.example:443"))
+	f.touch(f.log, base.Add(time.Minute))
+	f.rotate(f.log+".1", f.log+".2")
+	f.rotate(f.log, f.log+".1")
+	f.write(accessLine(4, "u1@loxcloud.com", "tcp:gen3.example:443"))
+	f.open()
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := f.domains(), "gen1.example gen1-tail.example gen2.example gen3.example"; got != want {
+		t.Fatalf("domains = %q, want %q", got, want)
+	}
+	// Nothing is read twice on later passes.
+	f.write(accessLine(5, "u1@loxcloud.com", "tcp:gen4.example:443"))
+	if err := f.col.runOnce(t.Context()); err != nil || f.server.total() != 5 {
+		t.Fatalf("err=%v total=%d", err, f.server.total())
+	}
+}
+
+func TestAccessCollectorGenerationsWithEqualModTimesAreReadOnce(t *testing.T) {
+	f := newAccessFixture(t)
+	f.write(accessLine(1, "u1@loxcloud.com", "tcp:gen1.example:443"))
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Now().Add(-time.Hour).Truncate(time.Second)
+	f.touch(f.log, stamp)
+	f.rotate(f.log, f.log+".1")
+	f.write(accessLine(2, "u1@loxcloud.com", "tcp:gen2.example:443"))
+	f.touch(f.log, stamp)
+	f.rotate(f.log+".1", f.log+".2")
+	f.rotate(f.log, f.log+".1")
+	f.write(accessLine(3, "u1@loxcloud.com", "tcp:gen3.example:443"))
+	for range 3 { // coarse clocks: every generation reports the same modification time
+		if err := f.col.runOnce(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := f.domains(), "gen1.example gen2.example gen3.example"; got != want {
+		t.Fatalf("domains = %q, want %q", got, want)
+	}
+}
+
+func TestAccessCollectorRotationRollbackDoesNotRepeatEvents(t *testing.T) {
+	f := newAccessFixture(t)
+	f.write(accessLine(1, "u1@loxcloud.com", "tcp:a.example:443"))
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// The log is renamed away and the new file does not exist yet.
+	f.write(accessLine(2, "u1@loxcloud.com", "tcp:b.example:443"))
+	f.rotate(f.log, f.log+".1")
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// The rotation is undone, and the proxy keeps writing to the original file.
+	f.rotate(f.log+".1", f.log)
+	f.write(accessLine(3, "u1@loxcloud.com", "tcp:c.example:443"))
+	f.open()
+	for range 2 {
+		if err := f.col.runOnce(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := f.domains(), "a.example b.example c.example"; got != want || f.server.total() != 3 {
+		t.Fatalf("domains = %q (server counted %d), want %q", got, f.server.total(), want)
+	}
+}
+
+func TestAccessCollectorRotationWithDelayedNewFile(t *testing.T) {
+	f := newAccessFixture(t)
+	f.write(accessLine(1, "u1@loxcloud.com", "tcp:a.example:443"))
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.write(accessLine(2, "u1@loxcloud.com", "tcp:b.example:443"))
+	f.rotate(f.log, f.log+".1")
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.write(accessLine(3, "u2@loxcloud.com", "tcp:c.example:443")) // the proxy creates the new file
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := f.domains(), "a.example b.example c.example"; got != want {
+		t.Fatalf("domains = %q, want %q", got, want)
+	}
+}
+
+func TestAccessCollectorSplitsRefusedBatchAndQuarantinesOnlyInvalidEvents(t *testing.T) {
+	f := newAccessFixture(t)
+	f.server.refuse = "bad.example"
+	f.write(
+		accessLine(1, "u1@loxcloud.com", "tcp:ok-1.example:443"),
+		accessLine(2, "u1@loxcloud.com", "tcp:ok-2.example:443"),
+		accessLine(3, "u1@loxcloud.com", "tcp:bad.example:443"),
+		accessLine(4, "u1@loxcloud.com", "tcp:ok-3.example:443"),
+		accessLine(5, "u1@loxcloud.com", "tcp:ok-4.example:443"),
+	)
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if f.server.total() != 4 {
+		t.Fatalf("server stored %d events, want the 4 valid ones", f.server.total())
+	}
+	state := f.store.snapshot()
+	if len(state.Quarantined) != 1 || state.Quarantined[0].Domain != "bad.example" || state.Rejected != 1 {
+		t.Fatalf("quarantine = %+v rejected=%d", state.Quarantined, state.Rejected)
+	}
+	if batches, _ := f.store.pendingEvents(); batches != 0 {
+		t.Fatal("the outbox must be empty after isolating the invalid event")
+	}
+	// The quarantined event survives a restart.
+	f.open()
+	if len(f.store.snapshot().Quarantined) != 1 {
+		t.Fatal("quarantine was not persisted")
+	}
+}
+
+// dropAfterCommit forwards each request to the receiver and then closes the connection instead of
+// answering, for the first `drops` requests. Request bodies are recorded verbatim.
+type dropAfterCommit struct {
+	next   http.Handler
+	mu     sync.Mutex
+	drops  int
+	bodies [][]byte
+}
+
+func (d *dropAfterCommit) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	d.mu.Lock()
+	d.bodies = append(d.bodies, body)
+	drop := d.drops > 0
+	if drop {
+		d.drops--
+	}
+	d.mu.Unlock()
+	if !drop {
+		d.next.ServeHTTP(w, r)
+		return
+	}
+	d.next.ServeHTTP(httptest.NewRecorder(), r) // the receiver commits, the node never hears about it
+	conn, _, err := w.(http.Hijacker).Hijack()
+	if err == nil {
+		_ = conn.Close()
+	}
+}
+
+func TestAccessCollectorRetriesIdenticalRequestAfterDroppedResponse(t *testing.T) {
+	server := &scriptedAccessServer{}
+	handler := &dropAfterCommit{next: pb.NewV2FlyAccessServiceServer(server, twirp.WithServerPathPrefix("")), drops: 1}
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	f := newAccessFixture(t)
+	f.client = mu.NewClient(srv.URL, "token", "node-1")
+	f.open()
+	f.write(
+		accessLine(1, "u1@loxcloud.com", "tcp:Example.com:443"),
+		accessLine(2, "u2@loxcloud.com#vless", "udp:cdn.example.net:443"),
+	)
+	if err := f.col.runOnce(t.Context()); err == nil {
+		t.Fatal("the dropped response must fail the pass")
+	}
+	// New log lines arrive and the collector restarts before retrying.
+	f.write(accessLine(3, "u3@loxcloud.com", "tcp:late.example:443"))
+	f.open()
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(handler.bodies) != 3 {
+		t.Fatalf("requests = %d, want original, identical retry and the new batch", len(handler.bodies))
+	}
+	if !bytes.Equal(handler.bodies[0], handler.bodies[1]) {
+		t.Fatalf("retry differs from the committed request:\n%s\n%s", handler.bodies[0], handler.bodies[1])
+	}
+	var committed pb.ReportV2FlyAccessRequest
+	if err := protojson.Unmarshal(handler.bodies[0], &committed); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		fmt.Sprintf("%d u1@loxcloud.com example.com", time.Date(2026, 12, 1, 21, 56, 1, 0, time.UTC).UnixMilli()),
+		fmt.Sprintf("%d u2@loxcloud.com#vless cdn.example.net", time.Date(2026, 12, 1, 21, 56, 2, 0, time.UTC).UnixMilli()),
+	}
+	var got []string
+	for _, event := range committed.Events {
+		got = append(got, fmt.Sprintf("%d %s %s", event.AcceptedAtUnixMillis, event.BackendEmail, event.DestinationDomain))
+	}
+	if strings.Join(got, "|") != strings.Join(want, "|") || committed.NodeId != "node-1" {
+		t.Fatalf("committed request = %v node=%q, want %v", got, committed.NodeId, want)
+	}
+	if server.total() != 3 {
+		t.Fatalf("server counted %d events, want 3", server.total())
+	}
+}
+
+// snapshot returns a deep copy of the persisted state for assertions.
+func (s *accessStore) snapshot() accessStateData {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return cloneAccessState(s.data)
 }
