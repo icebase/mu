@@ -1,0 +1,176 @@
+syntax = "proto3";
+
+package access.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/icebase/mu/proto/access/v1;accessv1";
+
+// V2FlyAccessIngestService receives V2Fly access logs forwarded by the Loki
+// Gateway. It is authenticated with the ingest-only bearer token.
+//
+// The delivery id is carried in the `Idempotency-Key` request header. A
+// delivery is acknowledged only after every event is durably stored; the same
+// id with the same payload is acknowledged again without being counted twice.
+service V2FlyAccessIngestService {
+  // IngestLokiPush stores one Loki push (one or more streams, possibly from
+  // several nodes).
+  //
+  // Error codes: InvalidArgument (bad envelope, unknown node, missing or
+  // malformed Idempotency-Key), Unauthenticated, ResourceExhausted (batch too
+  // large), AlreadyExists (same id, different payload), Unavailable
+  // (transient storage failure; retry with the same id).
+  rpc IngestLokiPush(IngestLokiPushRequest) returns (IngestLokiPushResponse);
+}
+
+message IngestLokiPushRequest {
+  repeated LokiStream streams = 1;
+}
+
+message LokiStream {
+  // Loki stream labels, e.g. {"service": "v2ray", "node_id": "hk-1"}.
+  map<string, string> labels = 1;
+  repeated LokiEntry entries = 2;
+}
+
+message LokiEntry {
+  // Loki entry timestamp (nanosecond precision).
+  google.protobuf.Timestamp time = 1;
+  // Raw log line.
+  string line = 2;
+}
+
+message IngestLokiPushResponse {
+  // True when this delivery id had already been applied; nothing was written.
+  bool duplicate = 1;
+  // Number of events stored for this delivery.
+  uint64 accepted_events = 2;
+  // Skipped log lines by reason (malformed, rejected, ip_destination,
+  // no_account, invalid_domain, oversize_line). Empty for duplicates.
+  map<string, uint64> skipped_events = 3;
+}
+
+// V2FlyAccessQueryService serves access statistics. It is authenticated with
+// the query-only bearer token and can read across nodes.
+//
+// All counts are de-duplicated request counts keyed by the V2Fly accept time.
+// Recent windows are subject to collection and ingest delay.
+service V2FlyAccessQueryService {
+  rpc GetSummary(GetSummaryRequest) returns (GetSummaryResponse);
+  rpc GetTimeSeries(GetTimeSeriesRequest) returns (GetTimeSeriesResponse);
+  rpc ListTopDomains(ListTopDomainsRequest) returns (ListTopDomainsResponse);
+  rpc ListTopAccounts(ListTopAccountsRequest) returns (ListTopAccountsResponse);
+  rpc ListTopNodes(ListTopNodesRequest) returns (ListTopNodesResponse);
+}
+
+// AccessFilter is shared by every query. Optional conditions combine with AND;
+// the values of a repeated condition combine with OR.
+message AccessFilter {
+  // Inclusive window start (required).
+  google.protobuf.Timestamp from = 1;
+  // Exclusive window end (required). from < to and to - from <= 31 days.
+  google.protobuf.Timestamp to = 2;
+  // Exact node ids (at most 50). Empty means all nodes.
+  repeated string node_ids = 3;
+  // Protocol-suffix-free accounts (at most 50). Values are normalized like
+  // the stored `account` (suffix after '#' removed, lower-cased).
+  repeated string accounts = 4;
+  // Exact raw account identifier including any '#vless' style suffix.
+  string backend_email = 5;
+  // Exact full hostname (normalized like the stored `domain`).
+  string domain = 6;
+  // Exact root domain (eTLD+1, normalized like the stored `root_domain`).
+  string root_domain = 7;
+}
+
+enum Bucket {
+  BUCKET_UNSPECIFIED = 0; // same as BUCKET_HOUR
+  BUCKET_HOUR = 1;
+  BUCKET_DAY = 2;
+}
+
+enum DomainGroupBy {
+  DOMAIN_GROUP_BY_UNSPECIFIED = 0; // same as DOMAIN_GROUP_BY_ROOT_DOMAIN
+  DOMAIN_GROUP_BY_ROOT_DOMAIN = 1;
+  DOMAIN_GROUP_BY_HOST = 2;
+}
+
+message GetSummaryRequest {
+  AccessFilter filter = 1;
+}
+
+message GetSummaryResponse {
+  uint64 request_count = 1;
+  uint64 unique_domains = 2;
+  uint64 unique_root_domains = 3;
+  uint64 unique_accounts = 4;
+  uint64 active_nodes = 5;
+}
+
+message GetTimeSeriesRequest {
+  AccessFilter filter = 1;
+  // Defaults to BUCKET_HOUR.
+  Bucket bucket = 2;
+  // IANA time zone such as "Asia/Shanghai". Defaults to "UTC".
+  string timezone = 3;
+}
+
+message GetTimeSeriesResponse {
+  Bucket bucket = 1;
+  string timezone = 2;
+  // Ascending, with empty buckets filled with zero.
+  repeated TimeSeriesItem items = 3;
+}
+
+message TimeSeriesItem {
+  google.protobuf.Timestamp bucket_start = 1;
+  uint64 request_count = 2;
+}
+
+message ListTopDomainsRequest {
+  AccessFilter filter = 1;
+  // Defaults to DOMAIN_GROUP_BY_ROOT_DOMAIN.
+  DomainGroupBy group_by = 2;
+  // Defaults to 20; range 1-100.
+  int32 limit = 3;
+}
+
+message ListTopDomainsResponse {
+  DomainGroupBy group_by = 1;
+  repeated TopDomainItem items = 2;
+}
+
+message TopDomainItem {
+  string domain = 1;
+  uint64 request_count = 2;
+}
+
+message ListTopAccountsRequest {
+  AccessFilter filter = 1;
+  // Defaults to 20; range 1-100.
+  int32 limit = 2;
+}
+
+message ListTopAccountsResponse {
+  repeated TopAccountItem items = 1;
+}
+
+message TopAccountItem {
+  string account = 1;
+  uint64 request_count = 2;
+}
+
+message ListTopNodesRequest {
+  AccessFilter filter = 1;
+  // Defaults to 20; range 1-100.
+  int32 limit = 2;
+}
+
+message ListTopNodesResponse {
+  repeated TopNodeItem items = 1;
+}
+
+message TopNodeItem {
+  string node_id = 1;
+  uint64 request_count = 2;
+}

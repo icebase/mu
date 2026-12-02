@@ -262,6 +262,23 @@ Behavior to know about:
 - Two users cannot share a key; the server rejects the second one.
 - Metrics are aggregate (`ss_server_*`) to keep cardinality independent of the user count.
 
+## V2Fly access receiver (`mu-access-receiver`)
+
+`cmd/mu-access-receiver` is a separate Butterfly Core service that receives V2Fly
+access logs from the Loki Gateway webhook, stores domain access events in
+ClickHouse and serves statistics over ConnectRPC (`access/v1/access.proto`). It
+does not affect `cmd/mu` or `cmd/ss-server`.
+
+```sh
+make build-access-receiver
+make proto-access                  # regenerate proto/access (needs buf)
+make test-access                   # set MU_ACCESS_TEST_CLICKHOUSE_ADDR to include the ClickHouse tests
+```
+
+See [docs/access-receiver.md](docs/access-receiver.md) for the interface,
+idempotency model, configuration (`config/access-receiver.example.yaml`), DDL
+(`sql/clickhouse/v2fly_access.sql`) and examples (`examples/access-receiver`).
+
 ## Docker Compose
 
 You can use Docker Compose to run mu in a containerized environment. Here's an example `docker-compose.yml` file:
