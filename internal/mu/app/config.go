@@ -22,6 +22,11 @@ type Config struct {
 	SSAddrs         []string
 	SSAPIToken      string
 
+	// V2FlyAccessLogFile enables domain access reporting from this V2Fly access log.
+	V2FlyAccessLogFile string
+	// V2FlyAccessLogTimezone is the zone of the log timestamps (IANA name or "Local").
+	V2FlyAccessLogTimezone string
+
 	// Metrics 配置
 	NodeMetricsReportingEnabled bool
 	V2FlyMetricsEnabled         bool
@@ -46,6 +51,8 @@ type Config struct {
 //   - MU_METRICS_ENABLED / MU_METRICS_PORT: Prometheus endpoint (default true / 9090)
 //   - MU_TRACING_ENABLED, MU_TRACING_EXPORTER, MU_TRACING_ENDPOINT, MU_TRACING_INSECURE,
 //     MU_TRACING_SERVICE_NAME, MU_TRACING_SAMPLE_RATE: OpenTelemetry tracing (disabled by default)
+//   - MU_V2FLY_ACCESS_LOG_FILE: V2Fly access log to report domain access events from (disabled when empty)
+//   - MU_V2FLY_ACCESS_LOG_TIMEZONE: Zone of the access log timestamps (default: the local zone)
 //   - MU_SS_ADDRS: Comma-separated list of ss-server management gRPC addresses
 //   - MU_SS_API_TOKEN: Shared token for the ss-server management API
 func ConfigFromEnv() *Config {
@@ -63,6 +70,7 @@ func ConfigFromEnv() *Config {
 	v.SetDefault("SS_ADDRS", "")
 	v.SetDefault("SS_API_TOKEN", "")
 	v.SetDefault("STATE_FILE", "data/mu-state.json")
+	v.SetDefault("V2FLY_ACCESS_LOG_FILE", "")
 
 	// Metrics defaults
 	v.SetDefault("NODE_METRICS_REPORTING_ENABLED", false)
@@ -96,6 +104,8 @@ func ConfigFromEnv() *Config {
 		StateFile:                   v.GetString("STATE_FILE"),
 		VlessInboundTag:             v.GetString("VLESS_INBOUND_TAG"),
 		SSAPIToken:                  v.GetString("SS_API_TOKEN"),
+		V2FlyAccessLogFile:          v.GetString("V2FLY_ACCESS_LOG_FILE"),
+		V2FlyAccessLogTimezone:      v.GetString("V2FLY_ACCESS_LOG_TIMEZONE"),
 		MetricsEnabled:              v.GetBool("METRICS_ENABLED"),
 		MetricsPort:                 v.GetString("METRICS_PORT"),
 		NodeMetricsReportingEnabled: v.GetBool("NODE_METRICS_REPORTING_ENABLED"),

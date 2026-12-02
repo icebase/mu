@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"syscall"
 	"time"
@@ -41,6 +42,9 @@ type App struct {
 	tracerProvider *sdktrace.TracerProvider
 	metricsServer  *http.Server
 	v2flyBackends  map[string]*v2fly.Manager
+
+	accessStore     *accessStore
+	accessCollector *accessCollector
 }
 
 func New(config *Config) *App { return &App{config: config} }
@@ -103,7 +107,30 @@ func (a *App) Init() (err error) {
 		a.userSync = append(a.userSync, syncer)
 	}
 	a.v2flyBackends = v2flyBackends
+	if err := a.initAccessReporting(path); err != nil {
+		return err
+	}
 	return a.initMetrics(v2flyBackends)
+}
+func (a *App) initAccessReporting(statePath string) error {
+	if a.config.V2FlyAccessLogFile == "" {
+		return nil
+	}
+	loc, err := accessLocation(a.config.V2FlyAccessLogTimezone)
+	if err != nil {
+		return err
+	}
+	logPath, err := filepath.Abs(a.config.V2FlyAccessLogFile)
+	if err != nil {
+		return err
+	}
+	a.accessStore, err = openAccessStore(statePath+".v2fly-access", a.config.MuNodeID, logPath)
+	if err != nil {
+		return fmt.Errorf("open V2Fly access state: %w", err)
+	}
+	a.accessCollector = newAccessCollector(logPath, loc, a.accessStore, a.muClient)
+	a.accessCollector.publishOutbox()
+	return nil
 }
 func (a *App) initTracing() error {
 	cfg := a.config.Tracing
@@ -157,9 +184,20 @@ func (a *App) Run() {
 			a.reportNodeMetrics(ctx)
 		}()
 	}
+	var accessDone chan struct{}
+	if a.accessCollector != nil {
+		accessDone = make(chan struct{})
+		go func() {
+			defer close(accessDone)
+			a.reportV2FlyAccess(ctx)
+		}()
+	}
 	a.jobs()
 	if reportingDone != nil {
 		<-reportingDone
+	}
+	if accessDone != nil {
+		<-accessDone
 	}
 	if err := a.Close(); err != nil {
 		slog.Error("shutdown failed", "error", err)
@@ -182,6 +220,9 @@ func (a *App) Close() error {
 	}
 	if a.tracerProvider != nil {
 		errs = append(errs, tracing.Shutdown(ctx, a.tracerProvider))
+	}
+	if a.accessStore != nil {
+		errs = append(errs, a.accessStore.Close())
 	}
 	if a.state != nil {
 		errs = append(errs, a.state.Close())

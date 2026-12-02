@@ -164,3 +164,15 @@ func TestConfigAPIDebug(t *testing.T) {
 		t.Fatal("API diagnostics should default to disabled")
 	}
 }
+
+func TestConfigV2FlyAccessLog(t *testing.T) {
+	if ConfigFromEnv().V2FlyAccessLogFile != "" {
+		t.Fatal("access reporting must be disabled by default")
+	}
+	t.Setenv("MU_V2FLY_ACCESS_LOG_FILE", "/var/log/v2ray/access.log")
+	t.Setenv("MU_V2FLY_ACCESS_LOG_TIMEZONE", "Asia/Shanghai")
+	cfg := ConfigFromEnv()
+	if cfg.V2FlyAccessLogFile != "/var/log/v2ray/access.log" || cfg.V2FlyAccessLogTimezone != "Asia/Shanghai" {
+		t.Fatalf("unexpected access log config: %+v", cfg)
+	}
+}

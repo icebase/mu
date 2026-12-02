@@ -161,7 +161,25 @@ func apiError(operation string, err error) error {
 	}
 	var remote twirp.Error
 	if errors.As(err, &remote) {
-		return fmt.Errorf("%s: %s", operation, remote.Code())
+		return &codedError{message: fmt.Sprintf("%s: %s", operation, remote.Code()), code: remote.Code()}
 	}
 	return fmt.Errorf("%s: transport failure", operation)
+}
+
+// codedError is a sanitized API error that still exposes the Twirp error code.
+type codedError struct {
+	message string
+	code    twirp.ErrorCode
+}
+
+func (e *codedError) Error() string { return e.message }
+
+// ErrorCode returns the Twirp error code of a failed MU API call, or "" when the failure
+// was not a Twirp error from the server (for example a transport failure).
+func ErrorCode(err error) twirp.ErrorCode {
+	var coded *codedError
+	if errors.As(err, &coded) {
+		return coded.code
+	}
+	return ""
 }

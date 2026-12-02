@@ -1,0 +1,452 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/icebase/mu"
+	pb "github.com/icebase/mu/proto/v1"
+	"github.com/twitchtv/twirp"
+)
+
+// scriptedAccessServer stands in for the MU Server. Each call consumes one scripted outcome;
+// "lose" records the batch as committed and then fails the response.
+type scriptedAccessServer struct {
+	mu       sync.Mutex
+	script   []string
+	received []*pb.ReportV2FlyAccessRequest
+	accepted map[string]int // events counted once per batch ID, as a deduplicating server would
+}
+
+func (s *scriptedAccessServer) ReportV2FlyAccess(_ context.Context, req *pb.ReportV2FlyAccessRequest) (*pb.ReportV2FlyAccessResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.received = append(s.received, req)
+	outcome := "ok"
+	if len(s.script) > 0 {
+		outcome, s.script = s.script[0], s.script[1:]
+	}
+	switch outcome {
+	case "unavailable":
+		return nil, twirp.NewError(twirp.Unavailable, "down")
+	case "invalid":
+		return nil, twirp.InvalidArgumentError("events", "bad")
+	}
+	if s.accepted == nil {
+		s.accepted = make(map[string]int)
+	}
+	s.accepted[req.GetBatchId()] = len(req.GetEvents())
+	if outcome == "lose" {
+		return nil, twirp.NewError(twirp.Unavailable, "response lost")
+	}
+	return &pb.ReportV2FlyAccessResponse{}, nil
+}
+
+func (s *scriptedAccessServer) total() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	total := 0
+	for _, count := range s.accepted {
+		total += count
+	}
+	return total
+}
+
+type accessFixture struct {
+	t      *testing.T
+	dir    string
+	log    string
+	server *scriptedAccessServer
+	client *mu.Client
+	store  *accessStore
+	col    *accessCollector
+}
+
+func newAccessFixture(t *testing.T, script ...string) *accessFixture {
+	t.Helper()
+	dir := t.TempDir()
+	server := &scriptedAccessServer{script: script}
+	handler := pb.NewV2FlyAccessServiceServer(server, twirp.WithServerPathPrefix(""))
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	f := &accessFixture{t: t, dir: dir, log: filepath.Join(dir, "access.log"), server: server,
+		client: mu.NewClient(srv.URL, "token", "node-1")}
+	f.open()
+	return f
+}
+
+// open starts a collector over the saved state, as after a restart.
+func (f *accessFixture) open() {
+	f.t.Helper()
+	if f.store != nil {
+		_ = f.store.Close()
+	}
+	store, err := openAccessStore(filepath.Join(f.dir, "state.json.v2fly-access"), "node-1", f.log)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() { _ = store.Close() })
+	f.store = store
+	f.col = newAccessCollector(f.log, time.UTC, store, f.client)
+	f.col.quiet = 0
+}
+
+func (f *accessFixture) write(lines ...string) {
+	f.t.Helper()
+	file, err := os.OpenFile(f.log, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	for _, line := range lines {
+		if _, err := file.WriteString(line); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+}
+
+func accessLine(second int, email, destination string) string {
+	return fmt.Sprintf("2026/12/02 21:56:%02d from tcp:203.0.113.9:5000 accepted %s [proxy] email: %s\n", second, destination, email)
+}
+
+func (f *accessFixture) events() []string {
+	var out []string
+	for _, request := range f.server.received {
+		for _, event := range request.Events {
+			out = append(out, fmt.Sprintf("%d %s %s", event.AcceptedAtUnixMillis, event.BackendEmail, event.DestinationDomain))
+		}
+	}
+	return out
+}
+
+func TestAccessCollectorReportsDomainEventsOnly(t *testing.T) {
+	f := newAccessFixture(t)
+	f.write(
+		accessLine(1, "u1@loxcloud.com", "tcp:Example.com:443"),
+		accessLine(2, "u1@loxcloud.com#vless", "tcp:93.184.216.34:443"),
+		accessLine(3, "u2@loxcloud.com#vless", "udp:cdn.example.net:443"),
+		"2026/12/02 21:56:04 from tcp:203.0.113.9:5000 rejected tcp:blocked.example:443\n",
+		"not an access line\n",
+	)
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Date(2026, 12, 2, 21, 56, 0, 0, time.UTC).UnixMilli()
+	want := []string{
+		fmt.Sprintf("%d u1@loxcloud.com example.com", stamp+1000),
+		fmt.Sprintf("%d u2@loxcloud.com#vless cdn.example.net", stamp+3000),
+	}
+	if got := f.events(); strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("events = %v, want %v", got, want)
+	}
+	for _, event := range f.server.received[0].Events {
+		if event.UplinkBytes != nil || event.DownlinkBytes != nil {
+			t.Fatal("access-log events must leave byte counts absent")
+		}
+	}
+	if f.server.received[0].NodeId != "node-1" {
+		t.Fatalf("node id = %q", f.server.received[0].NodeId)
+	}
+	if batches, events := f.store.pendingEvents(); batches != 0 || events != 0 {
+		t.Fatalf("acknowledged batch left in the outbox: %d/%d", batches, events)
+	}
+	// A second pass finds nothing new.
+	if err := f.col.runOnce(t.Context()); err != nil || len(f.server.received) != 1 {
+		t.Fatalf("second pass: err=%v batches=%d", err, len(f.server.received))
+	}
+}
+
+func TestAccessCollectorResendsLostResponseWithSameBatch(t *testing.T) {
+	f := newAccessFixture(t, "lose")
+	f.write(accessLine(1, "u1@loxcloud.com", "tcp:a.example:443"), accessLine(2, "u1@loxcloud.com", "tcp:a.example:443"))
+	if err := f.col.runOnce(t.Context()); err == nil {
+		t.Fatal("expected the lost response to fail the pass")
+	}
+	// More log arrives and the collector restarts before retrying.
+	f.write(accessLine(3, "u2@loxcloud.com", "tcp:b.example:443"))
+	f.open()
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.server.received) != 3 {
+		t.Fatalf("calls = %d, want the lost batch, its retry and the new batch", len(f.server.received))
+	}
+	first, retry, next := f.server.received[0], f.server.received[1], f.server.received[2]
+	if first.BatchId != retry.BatchId || len(retry.Events) != 2 {
+		t.Fatalf("retry used batch %q with %d events, want %q with 2", retry.BatchId, len(retry.Events), first.BatchId)
+	}
+	if next.BatchId == first.BatchId || len(next.Events) != 1 {
+		t.Fatalf("new events were merged into an old batch: %v", next)
+	}
+	if total := f.server.total(); total != 3 {
+		t.Fatalf("server counted %d events, want 3", total)
+	}
+}
+
+func TestAccessCollectorRestartDoesNotRegroupEvents(t *testing.T) {
+	f := newAccessFixture(t, "unavailable", "unavailable")
+	f.write(accessLine(1, "u1@loxcloud.com", "tcp:a.example:443"))
+	if _, err := f.col.collect(); err != nil {
+		t.Fatal(err)
+	}
+	f.open()
+	// Re-reading after restart must not queue the same line twice.
+	if _, err := f.col.collect(); err != nil {
+		t.Fatal(err)
+	}
+	if batches, events := f.store.pendingEvents(); batches != 1 || events != 1 {
+		t.Fatalf("outbox = %d batches, %d events; want 1 and 1", batches, events)
+	}
+	if err := f.col.runOnce(t.Context()); err == nil {
+		t.Fatal("expected unavailable server")
+	}
+	f.open()
+	if err := f.col.runOnce(t.Context()); err == nil {
+		t.Fatal("expected unavailable server")
+	}
+	f.open()
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if f.server.total() != 1 || len(f.server.received) != 3 {
+		t.Fatalf("total=%d calls=%d", f.server.total(), len(f.server.received))
+	}
+	for _, request := range f.server.received {
+		if request.BatchId != f.server.received[0].BatchId {
+			t.Fatal("retries changed the batch id")
+		}
+	}
+}
+
+func TestAccessCollectorWaitsForCompleteLines(t *testing.T) {
+	f := newAccessFixture(t)
+	line := accessLine(1, "u1@loxcloud.com", "tcp:a.example:443")
+	f.write(line[:30])
+	if err := f.col.runOnce(t.Context()); err != nil || len(f.server.received) != 0 {
+		t.Fatalf("partial line was consumed: err=%v calls=%d", err, len(f.server.received))
+	}
+	f.write(line[30:])
+	if err := f.col.runOnce(t.Context()); err != nil || f.server.total() != 1 {
+		t.Fatalf("completed line was not reported: err=%v total=%d", err, f.server.total())
+	}
+}
+
+func TestAccessCollectorSplitsLargeBacklogIntoStableBatches(t *testing.T) {
+	f := newAccessFixture(t)
+	f.col.maxBatch = 3
+	for i := 0; i < 7; i++ {
+		f.write(accessLine(i, "u1@loxcloud.com", "tcp:a.example:443"))
+	}
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var sizes []int
+	for _, request := range f.server.received {
+		sizes = append(sizes, len(request.Events))
+	}
+	if fmt.Sprint(sizes) != "[3 3 1]" || f.server.total() != 7 {
+		t.Fatalf("batch sizes = %v total = %d", sizes, f.server.total())
+	}
+}
+
+func TestAccessCollectorReadBudgetContinuesWithoutLoss(t *testing.T) {
+	f := newAccessFixture(t)
+	f.col.budget = int64(len(accessLine(0, "u1@loxcloud.com", "tcp:a.example:443")) * 2)
+	for i := 0; i < 5; i++ {
+		f.write(accessLine(i, "u1@loxcloud.com", "tcp:a.example:443"))
+	}
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if f.server.total() != 5 || len(f.events()) != 5 {
+		t.Fatalf("reported %d events", f.server.total())
+	}
+}
+
+func TestAccessCollectorRotationByRename(t *testing.T) {
+	f := newAccessFixture(t)
+	f.write(accessLine(1, "u1@loxcloud.com", "tcp:old-a.example:443"))
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// Events land in the old file, which is then renamed and replaced.
+	f.write(accessLine(2, "u1@loxcloud.com", "tcp:old-b.example:443"))
+	if err := os.Rename(f.log, f.log+".1"); err != nil {
+		t.Fatal(err)
+	}
+	f.write(accessLine(3, "u2@loxcloud.com", "tcp:new-a.example:443"))
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// The old file gets compressed away; later events keep flowing from the new file.
+	if err := os.Remove(f.log + ".1"); err != nil {
+		t.Fatal(err)
+	}
+	f.write(accessLine(4, "u2@loxcloud.com", "tcp:new-b.example:443"))
+	f.open()
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var domains []string
+	for _, event := range f.events() {
+		domains = append(domains, strings.Fields(event)[2])
+	}
+	want := "old-a.example old-b.example new-a.example new-b.example"
+	if strings.Join(domains, " ") != want {
+		t.Fatalf("domains = %v, want %s", domains, want)
+	}
+}
+
+func TestAccessCollectorRotatedFileIsReadOnlyOnceQuiet(t *testing.T) {
+	f := newAccessFixture(t)
+	f.write(accessLine(1, "u1@loxcloud.com", "tcp:a.example:443"))
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.write(accessLine(2, "u1@loxcloud.com", "tcp:b.example:443"))
+	if err := os.Rename(f.log, f.log+".1"); err != nil {
+		t.Fatal(err)
+	}
+	f.write(accessLine(3, "u1@loxcloud.com", "tcp:c.example:443"))
+	f.col.quiet = time.Hour // the proxy may still be writing to the renamed file
+	if err := f.col.runOnce(t.Context()); err != nil || f.server.total() != 1 {
+		t.Fatalf("read before the rotated file went quiet: err=%v total=%d", err, f.server.total())
+	}
+	f.col.quiet = 0
+	if err := f.col.runOnce(t.Context()); err != nil || f.server.total() != 3 {
+		t.Fatalf("after quiet period: err=%v total=%d", err, f.server.total())
+	}
+}
+
+func TestAccessCollectorTruncatedLogRestartsWithoutRepeating(t *testing.T) {
+	f := newAccessFixture(t)
+	f.write(accessLine(1, "u1@loxcloud.com", "tcp:a.example:443"), accessLine(2, "u1@loxcloud.com", "tcp:b.example:443"))
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// copytruncate: same inode, shorter file with different content.
+	if err := os.WriteFile(f.log, []byte(accessLine(30, "u2@loxcloud.com", "tcp:c.example:443")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// Refilled beyond the old offset before the next poll: the prefix no longer matches.
+	var refill string
+	for i := 31; i < 36; i++ {
+		refill += accessLine(i, "u3@loxcloud.com", "tcp:d.example:443")
+	}
+	if err := os.WriteFile(f.log, []byte(refill), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.server.total(); got != 2+1+5 {
+		t.Fatalf("total = %d, want 8", got)
+	}
+}
+
+func TestAccessCollectorDropsPermanentlyRejectedBatch(t *testing.T) {
+	f := newAccessFixture(t, "invalid")
+	f.col.maxBatch = 1
+	f.write(accessLine(1, "u1@loxcloud.com", "tcp:a.example:443"), accessLine(2, "u1@loxcloud.com", "tcp:b.example:443"))
+	if err := f.col.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if f.server.total() != 1 || f.store.snapshot().Rejected != 1 {
+		t.Fatalf("total=%d rejected=%d; the second batch must not be blocked by the first", f.server.total(), f.store.snapshot().Rejected)
+	}
+}
+
+func TestAccessStoreBindsNodeAndNewLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.access")
+	store, err := openAccessStore(path, "node-1", "/var/log/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.update(func(data *accessStateData) error {
+		data.Cursor = &accessCursor{Offset: 10}
+		data.Pending = []accessBatch{{ID: "b", Events: []accessEvent{{AcceptedAtUnixMillis: 1, BackendEmail: "e", Domain: "d.example"}}}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+	if _, err := openAccessStore(path, "other-node", "/var/log/a"); err == nil {
+		t.Fatal("state of another node was accepted")
+	}
+	store, err = openAccessStore(path, "node-1", "/var/log/other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	data := store.snapshot()
+	if data.Cursor != nil || len(data.Pending) != 1 {
+		t.Fatalf("new log file must reset the cursor and keep unsent batches: %+v", data)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("state permissions: %v %v", info, err)
+	}
+	if _, err := openAccessStore(path, "node-1", "/var/log/other"); err == nil {
+		t.Fatal("two processes opened the same access state")
+	}
+}
+
+func TestErrorCodeSurvivesSanitizedClientError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = twirp.WriteError(w, twirp.InvalidArgumentError("events", "secret detail"))
+	}))
+	defer server.Close()
+	_, err := mu.NewClient(server.URL, "token", "node-1").ReportV2FlyAccess(t.Context(), &pb.ReportV2FlyAccessRequest{BatchId: "b"})
+	if mu.ErrorCode(err) != twirp.InvalidArgument || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("code=%q err=%v", mu.ErrorCode(err), err)
+	}
+	if mu.ErrorCode(errors.New("x")) != "" {
+		t.Fatal("non-API errors have no code")
+	}
+}
+
+func TestAppReportsAccessLogEndToEnd(t *testing.T) {
+	server := &scriptedAccessServer{script: []string{"lose"}}
+	access := pb.NewV2FlyAccessServiceServer(server, twirp.WithServerPathPrefix(""))
+	srv := httptest.NewServer(access)
+	defer srv.Close()
+
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "access.log")
+	if err := os.WriteFile(logPath, []byte(accessLine(1, "u1@loxcloud.com#vless", "tcp:Example.com:443")+accessLine(2, "u1@loxcloud.com", "tcp:1.2.3.4:443")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MU_METRICS_ENABLED", "false")
+	cfg := ConfigFromEnv()
+	cfg.MuNodeID, cfg.MuAPIBaseURL, cfg.MuAPIToken = "node-1", srv.URL, "token"
+	cfg.StateFile = filepath.Join(dir, "state.json")
+	cfg.V2FlyAccessLogFile, cfg.V2FlyAccessLogTimezone = logPath, "UTC"
+	app := New(cfg)
+	if err := app.Init(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+	if err := app.accessCollector.runOnce(t.Context()); err == nil {
+		t.Fatal("first response is lost; expected an error")
+	}
+	if err := app.accessCollector.runOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(server.received) != 2 || server.received[0].BatchId != server.received[1].BatchId || server.total() != 1 {
+		t.Fatalf("calls=%d total=%d", len(server.received), server.total())
+	}
+	if event := server.received[1].Events[0]; event.BackendEmail != "u1@loxcloud.com#vless" || event.DestinationDomain != "example.com" {
+		t.Fatalf("unexpected event %v", event)
+	}
+}

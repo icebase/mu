@@ -34,6 +34,8 @@ Configuration is done via environment variables. The following environment varia
 | `MU_V2FLY_ADDRS` | Comma-separated list of V2Fly server addresses (VMess inbound, tag `proxy`) | `v2fly1.example.com,v2fly2.example.com` |
 | `MU_VLESS_ADDRS` | Comma-separated list of V2Fly server addresses with a VLESS inbound | `vless1.example.com,vless2.example.com` |
 | `MU_VLESS_INBOUND_TAG` | Tag of the VLESS inbound on those servers (default `vless`) | `vless` |
+| `MU_V2FLY_ACCESS_LOG_FILE` | V2Fly access log to read domain access events from; reporting is off when empty | `/var/log/v2ray/access.log` |
+| `MU_V2FLY_ACCESS_LOG_TIMEZONE` | IANA zone of the log timestamps (default: the local zone of the mu process) | `Asia/Shanghai` |
 | `MU_SS_ADDRS` | Comma-separated list of `ss-server` management gRPC addresses | `127.0.0.1:9091` |
 | `MU_SS_API_TOKEN` | Shared token for the `ss-server` management API; required when `MU_SS_ADDRS` is set | `change-me` |
 | `MU_METRICS_ENABLED` | Serve Prometheus metrics at `/metrics` (default `true`) | `true` |
@@ -155,7 +157,8 @@ in memory for the attempt and retry, so an outage can leave gaps in the metric h
 Log shippers can send raw V2Fly access events with `Client.ReportV2FlyAccess`. Mount the
 generated `V2FlyAccessService` Twirp handler with an empty path prefix to serve
 `/v1.V2FlyAccessService/ReportV2FlyAccess`. The client uses `X-Mu-Token` and its configured
-node ID. The MU daemon does not tail or aggregate access logs.
+node ID. The MU daemon can tail a V2Fly access log itself (next section); other log shippers can
+call the client directly.
 
 Send one event per accepted request whose destination is a hostname. Include the original
 accept timestamp in Unix milliseconds and the backend email as logged, including `#vless`
@@ -171,6 +174,40 @@ backend emails, and destination hostnames. Persist each batch atomically and ded
 `(node_id, batch_id)` before acknowledging. A shipper retry must resend the same events with
 the same batch ID. Assign each source event to a single batch so retries cannot inflate
 domain counts.
+
+### Collect V2Fly domain access events
+
+Set `MU_V2FLY_ACCESS_LOG_FILE` to the V2Fly `log.access` file and mu tails it, batches the events
+and reports them through `Client.ReportV2FlyAccess` every 15 seconds. The log must be readable by
+mu; in Docker mount the log directory read-only. V2Fly timestamps carry no zone, so set
+`MU_V2FLY_ACCESS_LOG_TIMEZONE` when mu does not run in the same zone as V2Fly.
+
+- **What is reported.** Only `accepted` lines with a hostname destination and a user identity. The
+  event keeps the original accept time (millisecond precision) and the identity exactly as logged,
+  including `#vless`. IP destinations, rejected requests and lines that do not match the access-log
+  grammar are skipped and counted in `mu_v2fly_access_lines_skipped_total{reason}`. The grammar is
+  strict, so a client-chosen hostname cannot forge another user's identity. Byte fields stay empty.
+- **Hostnames.** Lower-cased, one trailing dot removed, ASCII labels only. Anything else is skipped as
+  `invalid_domain`. The MU Server applies the same rules.
+- **Durability.** The log cursor and unsent batches live together in `<MU_STATE_FILE>.v2fly-access`
+  (private, locked, atomically replaced, bound to `MU_NODE_ID`). A batch is cut and the cursor moved
+  past its last line in one write, so each log line belongs to at most one batch. A batch keeps its
+  `batch_id` and events until the server acknowledges it, so retries after a failure, a restart or a
+  lost response resend the identical batch and the server counts it once. Only complete lines are
+  read. Do not delete this file to clear an error: the log would be read again from its start.
+- **First start.** Reading starts at the beginning of the log, so existing history is reported too.
+- **Rotation.** The cursor remembers the file's device, inode and a hash of its first 256 bytes. After
+  a rename-style rotation (for example `access.log` to `access.log.1` followed by a reopen), mu finds
+  the renamed sibling by inode, reads the rest of it once it has been idle for five seconds, then
+  continues with the new file. If the file was truncated in place (`copytruncate`) or the rotated
+  file is already gone, mu restarts from the beginning of the current file and counts
+  `mu_v2fly_access_log_resets_total`; lines written to a truncated file before mu read them cannot be
+  recovered, so prefer rename-based rotation and a quick V2Fly reopen.
+- **Backlog.** The outbox holds up to 100,000 events. When full mu stops reading, so the cursor never
+  moves past unsent events. Watch `mu_v2fly_access_outbox_events`.
+- **Permanent rejection.** If the server answers `invalid_argument`, the batch is dropped, logged with
+  its ID and counted in `mu_v2fly_access_batches_rejected_total`, so one bad batch cannot block the
+  rest. Authentication, permission and availability errors are retried forever.
 
 ### Traces
 

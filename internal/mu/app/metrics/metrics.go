@@ -166,6 +166,57 @@ var (
 		},
 	)
 
+	// V2Fly 访问日志（域名访问次数）上报
+	AccessEventsCollected = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "mu_v2fly_access_events_collected_total",
+			Help: "Accepted domain access events read from the V2Fly access log and queued for upload",
+		},
+	)
+
+	AccessEventsReported = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "mu_v2fly_access_events_reported_total",
+			Help: "Domain access events acknowledged by the MU Server",
+		},
+	)
+
+	AccessLinesSkipped = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "mu_v2fly_access_lines_skipped_total",
+			Help: "V2Fly access log lines that produced no event, by reason",
+		},
+		[]string{"reason"},
+	)
+
+	AccessBatchesRejected = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "mu_v2fly_access_batches_rejected_total",
+			Help: "Access batches the MU Server refused as invalid and that were dropped",
+		},
+	)
+
+	AccessLogResets = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "mu_v2fly_access_log_resets_total",
+			Help: "Times the access log was truncated or replaced and reading restarted from its beginning",
+		},
+	)
+
+	AccessOutboxBatches = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "mu_v2fly_access_outbox_batches",
+			Help: "Access event batches waiting for upload",
+		},
+	)
+
+	AccessOutboxEvents = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "mu_v2fly_access_outbox_events",
+			Help: "Access events waiting for upload",
+		},
+	)
+
 	// 后端（Trojan/V2Fly/VLESS）用户增删操作
 	BackendUserOperations = promauto.NewCounterVec(
 		prometheus.CounterOpts{
@@ -211,4 +262,10 @@ func SetOutbox(batches, logs int) {
 // ObserveBackendUserOperation records one add/remove call against a proxy backend.
 func ObserveBackendUserOperation(syncType, operation string, err error) {
 	BackendUserOperations.WithLabelValues(syncType, operation, Result(err)).Inc()
+}
+
+// SetAccessOutbox publishes the size of the pending access event queue.
+func SetAccessOutbox(batches, events int) {
+	AccessOutboxBatches.Set(float64(batches))
+	AccessOutboxEvents.Set(float64(events))
 }
