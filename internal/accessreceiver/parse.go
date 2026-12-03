@@ -111,18 +111,28 @@ type ParsedAccess struct {
 	EventTime time.Time
 }
 
+// sourcePattern matches the optional client address that follows the
+// timestamp. V2Fly prints either "from <addr> " (often with a network prefix,
+// e.g. "from tcp:1.2.3.4:5678 ") or, in newer builds, the bare endpoint
+// ("1.2.3.4:5678 " or "[2001:db8::1]:5678 ") without the "from" keyword. The
+// bare form is restricted to an IPv4 or bracketed IPv6 endpoint so that stray
+// words before "accepted" are not mistaken for an address.
+const sourcePattern = `(?:from \S+|(?:(?:tcp|udp):)?(?:\d{1,3}(?:\.\d{1,3}){3}|\[[^\]\s]+\]):\d{1,5})`
+
 // accessLine matches V2Fly access log lines:
 //
 //	2026/12/02 16:25:19.123456 from tcp:1.2.3.4:5678 accepted tcp:example.com:443 [in -> out] email: user@x#vless
+//	2026/12/02 16:25:19.123456 1.2.3.4:5678 accepted tcp:example.com:443 email: user@x#vless
 //
-// The source address, the [detour] block and the email are optional so that
-// older formats still parse; a missing email is reported as no_account.
+// The source address (with or without "from"), the [detour] block and the
+// email are optional so that older formats still parse; a missing email is
+// reported as no_account.
 var accessLine = regexp.MustCompile(
-	`^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,9})?) (?:from (\S+) )?(accepted|rejected)\s+(\S+)(?:\s+\[[^\]]*\])?(?:\s+email:\s*(.*))?$`)
+	`^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,9})?) (?:(` + sourcePattern + `) )?(accepted|rejected)\s+(\S+)(?:\s+\[[^\]]*\])?(?:\s+email:\s*(.*))?$`)
 
 // rejectedLine matches refused connections, whose tail is free-form text.
 var rejectedLine = regexp.MustCompile(
-	`^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,9})? (?:from \S+ )?rejected(?:\s|$)`)
+	`^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,9})? (?:` + sourcePattern + ` )?rejected(?:\s|$)`)
 
 // ParseAccessLine parses one raw log line. loc interprets the zone-less V2Fly
 // timestamp. On a skipped line the second result is one of the Skip* reasons.
