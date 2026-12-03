@@ -67,6 +67,15 @@ func TestParseAccessLine(t *testing.T) {
 	}
 
 	skips := map[string]string{
+		// Bare source endpoint (no "from" prefix) follows the same rules.
+		"2026/12/03 12:40:00 192.0.2.10:45678 accepted tcp:8.8.8.8:53 email: u@x.com":                      SkipIPDestination,
+		"2026/12/03 12:40:00 [2001:db8::10]:45678 accepted tcp:8.8.8.8:53 email: u@x.com":                  SkipIPDestination,
+		"2026/12/03 12:40:00 192.0.2.10:45678 accepted tcp:example.org:80":                                 SkipNoAccount,
+		"2026/12/03 12:40:00 192.0.2.10:45678 accepted tcp:example.org:80 email: #vless":                   SkipNoAccount,
+		"2026/12/03 12:40:00 192.0.2.10:45678 accepted tcp:bad_$host.com:80 email: u@x.com":                SkipInvalidDomain,
+		"2026/12/03 12:40:00 192.0.2.10:45678 accepted tcp:nohostport email: u@x.com":                      SkipMalformed,
+		"2026/12/03 12:40:00 192.0.2.10:45678 rejected proxy/vmess: invalid user":                          SkipRejected,
+		"2026/12/03 12:40:00 not-an-endpoint accepted tcp:example.org:80 email: u@x.com":                   SkipMalformed,
 		"2026/12/03 00:00:12 from tcp:1.2.3.4:5 accepted tcp:8.8.8.8:53 [in -> out] email: u@x.com":        SkipIPDestination,
 		"2026/12/03 00:00:12 from tcp:1.2.3.4:5 accepted tcp:[2001:db8::1]:443 [in -> out] email: u@x.com": SkipIPDestination,
 		"2026/12/03 00:00:12 from tcp:1.2.3.4:5 accepted tcp:example.org:80 [in -> out]":                   SkipNoAccount,
@@ -83,6 +92,32 @@ func TestParseAccessLine(t *testing.T) {
 	for line, want := range skips {
 		if _, got := ParseAccessLine(line, loc); got != want {
 			t.Errorf("ParseAccessLine(%q) skip = %q, want %q", line, got, want)
+		}
+	}
+}
+
+func TestParseAccessLineSourceForms(t *testing.T) {
+	loc := time.UTC
+	// Synthetic lines; the bare-endpoint forms have no "from" prefix.
+	lines := []string{
+		"2026/12/03 12:40:00.123456 192.0.2.10:45678 accepted tcp:example.net:443 email: smoke@example.net#vless",
+		"2026/12/03 12:40:00.123456 [2001:db8::10]:45678 accepted tcp:example.net:443 email: smoke@example.net#vless",
+		"2026/12/03 12:40:00.123456 tcp:192.0.2.10:45678 accepted tcp:example.net:443 [in -> out] email: smoke@example.net#vless",
+		"2026/12/03 12:40:00.123456 from 192.0.2.10:45678 accepted tcp:example.net:443 email: smoke@example.net#vless",
+		"2026/12/03 12:40:00.123456 from tcp:[2001:db8::10]:45678 accepted tcp:example.net:443 email: smoke@example.net#vless",
+		"2026/12/03 12:40:00.123456 accepted tcp:example.net:443 email: smoke@example.net#vless", // source omitted
+	}
+	want := ParsedAccess{
+		BackendEmail: "smoke@example.net#vless",
+		Account:      "smoke@example.net",
+		Domain:       "example.net",
+		RootDomain:   "example.net",
+		EventTime:    time.Date(2026, 12, 3, 12, 40, 0, 123456000, time.UTC),
+	}
+	for _, line := range lines {
+		got, reason := ParseAccessLine(line, loc)
+		if reason != "" || got != want {
+			t.Errorf("ParseAccessLine(%q) = %+v, %q; want %+v", line, got, reason, want)
 		}
 	}
 }

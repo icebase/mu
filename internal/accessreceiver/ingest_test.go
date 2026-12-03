@@ -222,6 +222,51 @@ func TestIngestConcurrentRedelivery(t *testing.T) {
 	}
 }
 
+// TestIngestNoFromPrefix covers V2Ray stdout lines whose source endpoint follows
+// the timestamp without a "from" prefix: valid hostname events must reach the
+// store, everything else is skipped with its usual reason.
+func TestIngestNoFromPrefix(t *testing.T) {
+	store := newMemStore()
+	in := newTestIngestor(t, store, nil)
+	lines := []string{
+		"2026/12/03 12:40:00.123456 192.0.2.10:45678 accepted tcp:example.net:443 email: smoke@example.net#vless",
+		"2026/12/03 12:40:01.123456 [2001:db8::10]:45678 accepted tcp:www.example.org:443 email: Smoke@Example.net#vmess",
+		"2026/12/03 12:40:02 192.0.2.10:45678 accepted tcp:198.51.100.7:443 email: smoke@example.net#vless", // IP target
+		"2026/12/03 12:40:03 192.0.2.10:45678 accepted tcp:example.net:443",                                 // no account
+		"2026/12/03 12:40:04 192.0.2.10:45678 accepted tcp:bad_$host.example:443 email: smoke@example.net",  // invalid domain
+		"2026/12/03 12:40:05 192.0.2.10:45678 rejected proxy/vless: invalid user",
+		"2026/12/03 12:40:06 garbage accepted tcp:example.net:443 email: smoke@example.net",
+	}
+	entries := make([]Entry, len(lines))
+	for i, l := range lines {
+		entries[i] = Entry{TimeNano: int64(i + 1), Line: l}
+	}
+	b := Batch{Streams: []Stream{NewStream(map[string]string{"node_id": "hk-1"}, entries)}}
+	res, err := in.Ingest(context.Background(), "d-nofrom", b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Accepted != 2 {
+		t.Fatalf("accepted = %d, want 2 (result %+v)", res.Accepted, res)
+	}
+	wantSkipped := map[string]uint64{
+		SkipIPDestination: 1, SkipNoAccount: 1, SkipInvalidDomain: 1, SkipRejected: 1, SkipMalformed: 1,
+	}
+	for k, v := range wantSkipped {
+		if res.Skipped[k] != v {
+			t.Errorf("skipped[%s] = %d, want %d", k, res.Skipped[k], v)
+		}
+	}
+	got := store.sortedEventKeys()
+	want := []string{
+		"hk-1|smoke@example.net|example.net|example.net",
+		"hk-1|smoke@example.net|www.example.org|example.org",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("events = %v, want %v", got, want)
+	}
+}
+
 func TestIngestValidation(t *testing.T) {
 	batchWith := func(labels map[string]string, lines ...string) Batch {
 		entries := make([]Entry, len(lines))
