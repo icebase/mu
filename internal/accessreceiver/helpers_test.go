@@ -9,7 +9,6 @@ import (
 	"sort"
 	"sync"
 	"testing"
-	"time"
 
 	"connectrpc.com/connect"
 	"github.com/gin-gonic/gin"
@@ -29,6 +28,7 @@ func testConfig(t *testing.T, mutate func(*Config)) *Config {
 		IngestTokenEnv: "T_INGEST",
 		QueryTokenEnv:  "T_QUERY",
 		LogTimezone:    "Asia/Shanghai",
+		Node:           NodeSettings{Map: map[string]string{"hk-1": "hk-1", "us-1": "us-1", "n": "n"}},
 		ClickHouse:     ClickHouseSettings{Addr: []string{"unused:9000"}},
 	}}
 	if mutate != nil {
@@ -162,9 +162,7 @@ func (m *memStore) physical() int {
 
 func (m *memStore) Summary(context.Context, Filter) (Summary, error) { return m.summary, m.err }
 
-func (m *memStore) TimeSeries(context.Context, Filter, Bucket, *time.Location) ([]TimeBucket, error) {
-	return nil, m.err
-}
+func (m *memStore) MinuteCounts(context.Context, Filter) ([]TimeBucket, error) { return nil, m.err }
 
 func (m *memStore) TopDomains(context.Context, Filter, DomainGroup, int) ([]Ranked, error) {
 	return nil, m.err

@@ -94,7 +94,10 @@ func (in *Ingestor) ingest(ctx context.Context, deliveryID string, batch Batch) 
 			return IngestResult{}, unavailable("record pending delivery", err)
 		}
 		// Another receiver may have claimed the id with a different payload
-		// concurrently; the oldest record wins.
+		// concurrently. The record inserted first (the store's insertion
+		// order, which is assigned atomically) owns the id, so of two racers
+		// the later one is guaranteed to see the earlier record here and to
+		// stop before writing any event.
 		recs, err = in.store.Deliveries(ctx, deliveryID)
 		if err != nil {
 			return IngestResult{}, unavailable("re-read delivery", err)
@@ -135,8 +138,9 @@ func decide(recs []Delivery, hash string) (res IngestResult, done bool, err erro
 }
 
 func unavailable(op string, err error) error {
-	slog.Warn("access ingest storage failure", "op", op, "error", err)
-	// The underlying error is not returned to the caller.
+	// Neither the log nor the response carries the underlying error: it can
+	// hold database details. Only the operation and a fixed category remain.
+	slog.Warn("access ingest storage failure", "op", op, "kind", errorKind(err))
 	return connect.NewError(connect.CodeUnavailable, errors.New("storage temporarily unavailable"))
 }
 
@@ -173,17 +177,11 @@ func (in *Ingestor) resolveNode(s Stream) (string, error) {
 	if !ok || strings.TrimSpace(value) == "" {
 		return "", fmt.Errorf("missing node label %q", label)
 	}
-	if len(in.cfg.Node.Map) > 0 {
-		id, ok := in.cfg.Node.Map[value]
-		if !ok {
-			return "", fmt.Errorf("unknown node %q", truncate(value, maxNodeIDLength))
-		}
-		return id, nil
+	id, ok := in.cfg.Node.Map[value]
+	if !ok {
+		return "", fmt.Errorf("unknown node %q", truncate(value, maxNodeIDLength))
 	}
-	if !validNodeID(value) {
-		return "", fmt.Errorf("invalid node label value for %q", label)
-	}
-	return value, nil
+	return id, nil
 }
 
 func truncate(s string, n int) string {
@@ -228,14 +226,22 @@ func (in *Ingestor) buildEvents(deliveryID string, b Batch, nodes []string) ([]E
 	return events, skipped
 }
 
-// checkLokiTime rejects timestamps before the epoch or beyond an int64 of
-// nanoseconds, matching what the JSON webhook accepts.
+// checkLokiTime converts seconds and nanoseconds to Unix nanoseconds. It
+// accepts exactly the range the JSON webhook accepts: 0 up to math.MaxInt64
+// nanoseconds, judged on seconds and the remainder together.
 func checkLokiTime(sec int64, nanos int32) (int64, bool) {
-	const maxSec = math.MaxInt64/int64(time.Second) - 1
-	if sec < 0 || sec > maxSec || nanos < 0 || nanos > 999_999_999 {
+	const (
+		perSecond = int64(time.Second)
+		maxSec    = math.MaxInt64 / perSecond
+		maxNanos  = math.MaxInt64 % perSecond // the remainder allowed in the last second
+	)
+	if sec < 0 || sec > maxSec || nanos < 0 || nanos >= int32(perSecond) {
 		return 0, false
 	}
-	return sec*int64(time.Second) + int64(nanos), true
+	if sec == maxSec && int64(nanos) > maxNanos {
+		return 0, false
+	}
+	return sec*perSecond + int64(nanos), true
 }
 
 // keyedMutex serializes work per delivery id inside one process.
@@ -270,5 +276,17 @@ func (k *keyedMutex) lock(key string) func() {
 			delete(k.m, key)
 		}
 		k.mu.Unlock()
+	}
+}
+
+// errorKind reduces a storage error to a fixed, non-sensitive category for logs.
+func errorKind(err error) string {
+	switch {
+	case errors.Is(err, ErrQueryTimeout), errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "storage_error"
 	}
 }

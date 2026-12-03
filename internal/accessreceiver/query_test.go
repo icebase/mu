@@ -3,6 +3,7 @@ package accessreceiver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -53,6 +54,9 @@ func TestQueryFilterValidation(t *testing.T) {
 		}},
 		{name: "50 nodes", mut: func(f *accessv1.AccessFilter) { f.NodeIds = many(50) }, ok: true},
 		{name: "51 nodes", mut: func(f *accessv1.AccessFilter) { f.NodeIds = many(51) }},
+		{name: "whitespace node", mut: func(f *accessv1.AccessFilter) { f.NodeIds = []string{"   "} }},
+		{name: "node with a space", mut: func(f *accessv1.AccessFilter) { f.NodeIds = []string{"hk 1"} }},
+		{name: "node too long", mut: func(f *accessv1.AccessFilter) { f.NodeIds = []string{strings.Repeat("a", 65)} }},
 		{name: "empty node", mut: func(f *accessv1.AccessFilter) { f.NodeIds = []string{"a", ""} }},
 		{name: "50 accounts", mut: func(f *accessv1.AccessFilter) { f.Accounts = many(50) }, ok: true},
 		{name: "51 accounts", mut: func(f *accessv1.AccessFilter) { f.Accounts = many(51) }},
@@ -97,6 +101,12 @@ func TestQueryFilterNormalization(t *testing.T) {
 	}
 	if len(f.Accounts) != 2 || f.Accounts[0] != "u1@x.com" || f.Accounts[1] != "u2@x.com" {
 		t.Errorf("accounts = %v", f.Accounts)
+	}
+	if sub, err := parseFilter(filterOf(func(f *accessv1.AccessFilter) { f.RootDomain = "WWW.Google.com." })); err != nil || sub.RootDomain != "google.com" {
+		t.Errorf("a subdomain given as root_domain must reduce to its eTLD+1: %+v, %v", sub, err)
+	}
+	if sub, err := parseFilter(filterOf(func(f *accessv1.AccessFilter) { f.RootDomain = "cdn.example.co.uk" })); err != nil || sub.RootDomain != "example.co.uk" {
+		t.Errorf("multi-label public suffix: %+v, %v", sub, err)
 	}
 	if len(f.NodeIDs) != 1 || f.Domain != "www.google.com" || f.RootDomain != "google.com" || f.BackendEmail != "U1@X.com#vless" {
 		t.Errorf("filter = %+v", f)
@@ -187,5 +197,74 @@ func TestBucketStarts(t *testing.T) {
 	hours := BucketStarts(from, time.Date(2026, 3, 9, 0, 0, 0, 0, newYork), BucketHour, newYork)
 	if len(hours) != 23 {
 		t.Fatalf("hours on the DST day = %d, want 23", len(hours))
+	}
+}
+
+func TestBucketBoundariesAcrossHalfHourDST(t *testing.T) {
+	lordHowe, err := time.LoadLocation("Australia/Lord_Howe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 2026-10-04 02:00 LHST (+10:30) becomes 02:30 LHDT (+11:00) at 15:30Z.
+	from := time.Date(2026, 10, 3, 14, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 10, 3, 18, 0, 0, 0, time.UTC)
+	starts := BucketStarts(from, to, BucketHour, lordHowe)
+	var got []string
+	for _, s := range starts {
+		got = append(got, s.UTC().Format("15:04")+" "+s.Format("15:04 -0700"))
+	}
+	want := []string{
+		"13:30 00:00 +1030", // local 00:00 (contains `from`)
+		"14:30 01:00 +1030", // local 01:00
+		"15:30 02:30 +1100", // the shift: a 30 minute bucket
+		"16:00 03:00 +1100", // local 03:00 is present: the series does not drift to :30
+		"17:00 04:00 +1100",
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("buckets =\n%v\nwant\n%v", got, want)
+	}
+
+	// Folding assigns every minute to exactly one of those buckets.
+	at := func(h, m int) TimeBucket {
+		return TimeBucket{Start: time.Date(2026, 10, 3, h, m, 0, 0, time.UTC), Count: 1}
+	}
+	counts := FoldMinutes(starts, []TimeBucket{at(14, 45), at(15, 10), at(15, 45), at(16, 15), at(17, 30)})
+	if fmt.Sprint(counts) != "[0 2 1 1 1]" {
+		t.Fatalf("counts = %v", counts)
+	}
+	// The fall-back (2026-04-05 02:00 LHDT -> 01:30 LHST) repeats half an hour.
+	from = time.Date(2026, 4, 4, 14, 0, 0, 0, time.UTC)
+	to = time.Date(2026, 4, 4, 17, 0, 0, 0, time.UTC)
+	for i, s := range BucketStarts(from, to, BucketHour, lordHowe) {
+		if i > 0 && !s.After(BucketStarts(from, to, BucketHour, lordHowe)[i-1]) {
+			t.Fatal("buckets must ascend")
+		}
+	}
+}
+
+// Each minute must fall into one bucket for every zone, including those whose
+// local hours are not UTC hours.
+func TestFoldMinutesCoversEveryMinute(t *testing.T) {
+	for _, name := range []string{"UTC", "Asia/Kolkata", "Asia/Kathmandu", "Australia/Lord_Howe", "America/New_York", "Pacific/Chatham"} {
+		loc, err := time.LoadLocation(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, bucket := range []Bucket{BucketHour, BucketDay} {
+			from := time.Date(2026, 3, 7, 3, 7, 0, 0, time.UTC)
+			to := from.Add(72 * time.Hour)
+			starts := BucketStarts(from, to, bucket, loc)
+			var minutes []TimeBucket
+			for m := from; m.Before(to); m = m.Add(time.Minute) {
+				minutes = append(minutes, TimeBucket{Start: m, Count: 1})
+			}
+			var total uint64
+			for _, c := range FoldMinutes(starts, minutes) {
+				total += c
+			}
+			if total != uint64(len(minutes)) {
+				t.Errorf("%s bucket=%d: folded %d of %d minutes", name, bucket, total, len(minutes))
+			}
+		}
 	}
 }

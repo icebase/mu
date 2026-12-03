@@ -68,6 +68,10 @@ func OpenClickHouse(ctx context.Context, cfg ClickHouseSettings) (*ClickHouseSto
 			return nil, err
 		}
 	}
+	if err := s.checkSchema(ctx); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -109,6 +113,49 @@ func (s *ClickHouseStore) EnsureSchema(ctx context.Context, eventDays, deliveryD
 	return nil
 }
 
+// checkSchema verifies the tables exist and that the deliveries table keeps its
+// insertion order (_block_number), which the idempotency claim relies on.
+func (s *ClickHouseStore) checkSchema(ctx context.Context) error {
+	for _, q := range []string{
+		"SELECT delivery_id, payload_hash, status, event_count, _block_number FROM " + deliveriesTable + " LIMIT 0",
+		"SELECT event_time, node_id, account, domain, root_domain, delivery_id, event_seq FROM " + eventsTable + " LIMIT 0",
+	} {
+		rows, err := s.conn.Query(ctx, q)
+		if err != nil {
+			return fmt.Errorf("clickhouse schema check failed (apply sql/clickhouse/v2fly_access.sql; "+
+				"the deliveries table needs enable_block_number_column=1): %w", err)
+		}
+		_ = rows.Close()
+	}
+	return s.checkBlockNumbers(ctx)
+}
+
+// checkBlockNumbers rejects a deliveries table that does not persist
+// _block_number. Without the setting the virtual column is derived from part
+// names and is lost when parts merge, which would break the first-writer claim.
+func (s *ClickHouseStore) checkBlockNumbers(ctx context.Context) error {
+	var engine string
+	if err := s.conn.QueryRow(ctx,
+		"SELECT engine_full FROM system.tables WHERE database = currentDatabase() AND name = ?",
+		deliveriesTable).Scan(&engine); err != nil {
+		return fmt.Errorf("clickhouse schema check failed: read %s table definition: %w", deliveriesTable, err)
+	}
+	if strings.Contains(engine, "enable_block_number_column = 1") {
+		return nil
+	}
+	if !strings.Contains(engine, "enable_block_number_column") { // server-wide MergeTree default
+		var def string
+		err := s.conn.QueryRow(ctx,
+			"SELECT value FROM system.merge_tree_settings WHERE name = 'enable_block_number_column'").Scan(&def)
+		if err == nil && def == "1" {
+			return nil
+		}
+	}
+	return fmt.Errorf("clickhouse schema check failed: table %s must be created with "+
+		"SETTINGS enable_block_number_column = 1 (see sql/clickhouse/v2fly_access.sql): the idempotency "+
+		"claim relies on persisted insertion order", deliveriesTable)
+}
+
 func wrapErr(op string, err error) error {
 	var ex *clickhouse.Exception
 	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ex) && ex.Code == clickhouseTimeoutCode) {
@@ -124,7 +171,7 @@ func wrapErr(op string, err error) error {
 func (s *ClickHouseStore) Deliveries(ctx context.Context, id string) ([]Delivery, error) {
 	rows, err := s.conn.Query(ctx,
 		"SELECT payload_hash, status, event_count FROM "+deliveriesTable+
-			" WHERE delivery_id = ? ORDER BY recorded_at ASC, payload_hash ASC", id)
+			" WHERE delivery_id = ? ORDER BY _block_number ASC", id)
 	if err != nil {
 		return nil, wrapErr("query deliveries", err)
 	}
@@ -243,18 +290,14 @@ func (s *ClickHouseStore) Summary(ctx context.Context, f Filter) (Summary, error
 	return out, nil
 }
 
-// TimeSeries implements Store.
-func (s *ClickHouseStore) TimeSeries(ctx context.Context, f Filter, bucket Bucket, loc *time.Location) ([]TimeBucket, error) {
+// MinuteCounts implements Store.
+func (s *ClickHouseStore) MinuteCounts(ctx context.Context, f Filter) ([]TimeBucket, error) {
 	w, args := where(f)
-	fn := "toStartOfHour"
-	if bucket == BucketDay {
-		fn = "toStartOfDay"
-	}
-	q := "SELECT toInt64(toUnixTimestamp(" + fn + "(toTimeZone(event_time, ?)))) AS b, " + uniqEvents +
-		" FROM " + eventsTable + " WHERE " + w + " GROUP BY b ORDER BY b"
-	rows, err := s.conn.Query(s.queryCtx(ctx), q, append([]any{loc.String()}, args...)...)
+	q := "SELECT toInt64(toUnixTimestamp(toStartOfMinute(event_time))) AS m, " + uniqEvents +
+		" FROM " + eventsTable + " WHERE " + w + " GROUP BY m ORDER BY m"
+	rows, err := s.conn.Query(s.queryCtx(ctx), q, args...)
 	if err != nil {
-		return nil, wrapErr("time series", err)
+		return nil, wrapErr("minute counts", err)
 	}
 	defer rows.Close()
 	var out []TimeBucket
@@ -262,12 +305,12 @@ func (s *ClickHouseStore) TimeSeries(ctx context.Context, f Filter, bucket Bucke
 		var sec int64
 		var n uint64
 		if err := rows.Scan(&sec, &n); err != nil {
-			return nil, wrapErr("scan time series", err)
+			return nil, wrapErr("scan minute counts", err)
 		}
 		out = append(out, TimeBucket{Start: time.Unix(sec, 0).UTC(), Count: n})
 	}
 	if err := rows.Err(); err != nil {
-		return nil, wrapErr("read time series", err)
+		return nil, wrapErr("read minute counts", err)
 	}
 	return out, nil
 }
@@ -296,8 +339,8 @@ func (s *ClickHouseStore) TopNodes(ctx context.Context, f Filter, limit int) ([]
 func (s *ClickHouseStore) top(ctx context.Context, f Filter, col string, limit int) ([]Ranked, error) {
 	w, args := where(f)
 	q := "SELECT toString(" + col + ") AS k, " + uniqEvents + " AS c FROM " + eventsTable +
-		" WHERE " + w + " GROUP BY k ORDER BY c DESC, k ASC LIMIT " + strconv.Itoa(limit)
-	rows, err := s.conn.Query(s.queryCtx(ctx), q, args...)
+		" WHERE " + w + " GROUP BY k ORDER BY c DESC, k ASC LIMIT ?"
+	rows, err := s.conn.Query(s.queryCtx(ctx), q, append(args, uint64(limit))...) //nolint:gosec // limit is validated to 1..100
 	if err != nil {
 		return nil, wrapErr("top "+col, err)
 	}

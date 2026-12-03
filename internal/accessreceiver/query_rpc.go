@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"time"
 
 	"connectrpc.com/connect"
@@ -15,13 +16,11 @@ import (
 
 // Query limits.
 const (
-	MaxQueryWindow   = 31 * 24 * time.Hour
-	MaxFilterValues  = 50
-	DefaultTopLimit  = 20
-	MaxTopLimit      = 100
-	maxBackendEmail  = 320
-	secondsPerHour   = 3600
-	filterNodeIDSize = maxNodeIDLength
+	MaxQueryWindow  = 31 * 24 * time.Hour
+	MaxFilterValues = 50
+	DefaultTopLimit = 20
+	MaxTopLimit     = 100
+	maxBackendEmail = 320
 )
 
 // QueryHandler implements V2FlyAccessQueryService.
@@ -55,14 +54,17 @@ func mapQueryError(rpc string, err error) error {
 	if errors.As(err, &ce) {
 		return err
 	}
-	switch {
-	case errors.Is(err, ErrQueryTimeout), errors.Is(err, context.DeadlineExceeded):
-		slog.Warn("access query timed out", "rpc", rpc)
+	// Only the rpc name and a fixed category are logged: the storage error can
+	// carry database details.
+	kind := errorKind(err)
+	switch kind {
+	case "timeout":
+		slog.Warn("access query failed", "rpc", rpc, "kind", kind)
 		return connect.NewError(connect.CodeDeadlineExceeded, errors.New("query timed out"))
-	case errors.Is(err, context.Canceled):
+	case "canceled":
 		return connect.NewError(connect.CodeCanceled, errors.New("request canceled"))
 	default:
-		slog.Warn("access query storage failure", "rpc", rpc, "error", err)
+		slog.Warn("access query failed", "rpc", rpc, "kind", kind)
 		return connect.NewError(connect.CodeUnavailable, errors.New("storage temporarily unavailable"))
 	}
 }
@@ -110,23 +112,19 @@ func (h *QueryHandler) GetTimeSeries(
 	if err != nil {
 		return nil, err
 	}
-	got, err := run(ctx, h, "GetTimeSeries", func(ctx context.Context) ([]TimeBucket, error) {
-		return h.store.TimeSeries(ctx, f, bucket, loc)
+	minutes, err := run(ctx, h, "GetTimeSeries", func(ctx context.Context) ([]TimeBucket, error) {
+		return h.store.MinuteCounts(ctx, f)
 	})
 	if err != nil {
 		return nil, err
 	}
-	counts := make(map[int64]uint64, len(got))
-	for _, b := range got {
-		counts[b.Start.Unix()] += b.Count
-	}
+	// The same boundaries both fill the empty buckets and fold the minute
+	// counts, so every row lands in exactly one listed bucket.
 	starts := BucketStarts(f.From, f.To, bucket, loc)
+	counts := FoldMinutes(starts, minutes)
 	items := make([]*accessv1.TimeSeriesItem, 0, len(starts))
-	for _, s := range starts {
-		items = append(items, &accessv1.TimeSeriesItem{
-			BucketStart:  timestamppb.New(s),
-			RequestCount: counts[s.Unix()],
-		})
+	for i, start := range starts {
+		items = append(items, &accessv1.TimeSeriesItem{BucketStart: timestamppb.New(start), RequestCount: counts[i]})
 	}
 	return connect.NewResponse(&accessv1.GetTimeSeriesResponse{Bucket: protoBucket, Timezone: tzName, Items: items}), nil
 }
@@ -136,7 +134,7 @@ func (h *QueryHandler) ListTopDomains(
 	ctx context.Context, req *connect.Request[accessv1.ListTopDomainsRequest],
 ) (*connect.Response[accessv1.ListTopDomainsResponse], error) {
 
-	f, err := parseFilter(req.Msg.GetFilter())
+	f, limit, err := parseTop(req.Msg.GetFilter(), req.Msg.GetLimit())
 	if err != nil {
 		return nil, err
 	}
@@ -149,10 +147,6 @@ func (h *QueryHandler) ListTopDomains(
 		group, protoGroup = GroupHost, accessv1.DomainGroupBy_DOMAIN_GROUP_BY_HOST
 	default:
 		return nil, invalid("unknown group_by")
-	}
-	limit, err := parseLimit(req.Msg.GetLimit())
-	if err != nil {
-		return nil, err
 	}
 	rows, err := run(ctx, h, "ListTopDomains", func(ctx context.Context) ([]Ranked, error) {
 		return h.store.TopDomains(ctx, f, group, limit)
@@ -172,11 +166,7 @@ func (h *QueryHandler) ListTopAccounts(
 	ctx context.Context, req *connect.Request[accessv1.ListTopAccountsRequest],
 ) (*connect.Response[accessv1.ListTopAccountsResponse], error) {
 
-	f, err := parseFilter(req.Msg.GetFilter())
-	if err != nil {
-		return nil, err
-	}
-	limit, err := parseLimit(req.Msg.GetLimit())
+	f, limit, err := parseTop(req.Msg.GetFilter(), req.Msg.GetLimit())
 	if err != nil {
 		return nil, err
 	}
@@ -198,11 +188,7 @@ func (h *QueryHandler) ListTopNodes(
 	ctx context.Context, req *connect.Request[accessv1.ListTopNodesRequest],
 ) (*connect.Response[accessv1.ListTopNodesResponse], error) {
 
-	f, err := parseFilter(req.Msg.GetFilter())
-	if err != nil {
-		return nil, err
-	}
-	limit, err := parseLimit(req.Msg.GetLimit())
+	f, limit, err := parseTop(req.Msg.GetFilter(), req.Msg.GetLimit())
 	if err != nil {
 		return nil, err
 	}
@@ -217,6 +203,19 @@ func (h *QueryHandler) ListTopNodes(
 		items = append(items, &accessv1.TopNodeItem{NodeId: r.Key, RequestCount: r.Count})
 	}
 	return connect.NewResponse(&accessv1.ListTopNodesResponse{Items: items}), nil
+}
+
+// parseTop validates what the three ranking RPCs share: the filter and limit.
+func parseTop(filter *accessv1.AccessFilter, limit int32) (Filter, int, error) {
+	f, err := parseFilter(filter)
+	if err != nil {
+		return Filter{}, 0, err
+	}
+	n, err := parseLimit(limit)
+	if err != nil {
+		return Filter{}, 0, err
+	}
+	return f, n, nil
 }
 
 func parseLimit(limit int32) (int, error) {
@@ -292,7 +291,9 @@ func parseFilter(in *accessv1.AccessFilter) (Filter, error) {
 		}
 	}
 	if v := in.GetRootDomain(); v != "" {
-		if f.RootDomain, _, err = NormalizeDomain(v); err != nil {
+		// The stored root_domain is the eTLD+1, so a subdomain is reduced the
+		// same way (www.google.com -> google.com).
+		if _, f.RootDomain, err = NormalizeDomain(v); err != nil {
 			return Filter{}, invalid("filter.root_domain is not a valid hostname")
 		}
 	}
@@ -304,7 +305,7 @@ func parseNodeIDs(in []string) ([]string, error) {
 		return nil, invalid("filter.node_ids has more than %d values", MaxFilterValues)
 	}
 	return dedupe(in, func(v string) (string, bool) {
-		return v, v != "" && len(v) <= filterNodeIDSize
+		return v, validNodeID(v) // the same rule that node ids are stored with
 	}, "filter.node_ids")
 }
 
@@ -339,6 +340,12 @@ func dedupe(in []string, norm func(string) (string, bool), field string) ([]stri
 }
 
 // BucketStarts lists every bucket start covering [from, to) in loc, ascending.
+//
+// Hour buckets start at local whole hours and also at every UTC-offset change,
+// so a half-hour DST shift (Australia/Lord_Howe) yields a short bucket and then
+// the next local whole hour instead of drifting off the hour. Day buckets start
+// at each change of the local date, which is local midnight (or the first
+// instant of the day when midnight does not exist).
 func BucketStarts(from, to time.Time, bucket Bucket, loc *time.Location) []time.Time {
 	var starts []time.Time
 	cur := TruncateBucket(from, bucket, loc)
@@ -349,24 +356,56 @@ func BucketStarts(from, to time.Time, bucket Bucket, loc *time.Location) []time.
 	return starts
 }
 
-// TruncateBucket returns the start of the bucket containing t. Hour buckets
-// start on local whole hours (which are half hours in UTC for zones such as
-// Asia/Kolkata); day buckets start at local midnight.
+// TruncateBucket returns the start of the bucket containing t.
 func TruncateBucket(t time.Time, bucket Bucket, loc *time.Location) time.Time {
-	if bucket == BucketDay {
-		y, m, d := t.In(loc).Date()
-		return time.Date(y, m, d, 0, 0, 0, 0, loc)
+	t = t.Truncate(time.Minute)
+	for i := 0; i < maxBoundaryScan; i++ {
+		if isBoundary(t, bucket, loc) {
+			return t.In(loc)
+		}
+		t = t.Add(-time.Minute)
 	}
-	_, offset := t.In(loc).Zone()
-	local := t.Unix() + int64(offset)
-	local -= ((local % secondsPerHour) + secondsPerHour) % secondsPerHour
-	return time.Unix(local-int64(offset), 0).In(loc)
+	return t.In(loc)
 }
 
 func nextBucket(cur time.Time, bucket Bucket, loc *time.Location) time.Time {
-	if bucket == BucketDay {
-		y, m, d := cur.In(loc).Date()
-		return time.Date(y, m, d+1, 0, 0, 0, 0, loc)
+	t := cur.Add(time.Minute)
+	for i := 0; i < maxBoundaryScan; i++ {
+		if isBoundary(t, bucket, loc) {
+			return t.In(loc)
+		}
+		t = t.Add(time.Minute)
 	}
-	return cur.Add(time.Hour)
+	return t.In(loc)
+}
+
+// maxBoundaryScan bounds the minute-by-minute search for a bucket boundary (a
+// day plus a margin for the longest historical gaps).
+const maxBoundaryScan = 3 * 24 * 60
+
+// isBoundary reports whether the minute-aligned instant t starts a bucket.
+func isBoundary(t time.Time, bucket Bucket, loc *time.Location) bool {
+	local, prev := t.In(loc), t.Add(-time.Minute).In(loc)
+	if bucket == BucketDay {
+		y, m, d := local.Date()
+		py, pm, pd := prev.Date()
+		return y != py || m != pm || d != pd
+	}
+	_, off := local.Zone()
+	_, prevOff := prev.Zone()
+	return local.Minute() == 0 || off != prevOff
+}
+
+// FoldMinutes adds each minute count to the bucket that contains it. starts
+// must be ascending; minutes before the first start are ignored.
+func FoldMinutes(starts []time.Time, minutes []TimeBucket) []uint64 {
+	out := make([]uint64, len(starts))
+	for _, m := range minutes {
+		// The last start <= m.Start.
+		i := sort.Search(len(starts), func(i int) bool { return starts[i].After(m.Start) }) - 1
+		if i >= 0 {
+			out[i] += m.Count
+		}
+	}
+	return out
 }

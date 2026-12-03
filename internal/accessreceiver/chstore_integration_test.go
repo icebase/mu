@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -273,6 +274,8 @@ func TestClickHouseEndToEnd(t *testing.T) {
 			{"backend_email exact without suffix", func(f *accessv1.AccessFilter) { f.BackendEmail = "u1@loxcloud.com" }, 1},
 			{"domain normalized", func(f *accessv1.AccessFilter) { f.Domain = "WWW.google.com." }, 2},
 			{"root_domain", func(f *accessv1.AccessFilter) { f.RootDomain = "example.co.uk" }, 2},
+			{"root_domain given as a subdomain reduces to eTLD+1", func(f *accessv1.AccessFilter) { f.RootDomain = "WWW.google.com" }, 2},
+			{"root_domain of a deep subdomain on a multi-label suffix", func(f *accessv1.AccessFilter) { f.RootDomain = "x.cdn.example.co.uk" }, 2},
 			{"AND node+account", func(f *accessv1.AccessFilter) { f.NodeIds = []string{"us-1"}; f.Accounts = []string{"u1@loxcloud.com"} }, 1},
 			{"AND everything", func(f *accessv1.AccessFilter) {
 				f.NodeIds = []string{"hk-1"}
@@ -282,7 +285,7 @@ func TestClickHouseEndToEnd(t *testing.T) {
 				f.RootDomain = "google.com"
 			}, 1},
 			{"AND with no match", func(f *accessv1.AccessFilter) { f.NodeIds = []string{"hk-1"}; f.Domain = "api.example.com" }, 0},
-			{"a value that looks like SQL", func(f *accessv1.AccessFilter) { f.NodeIds = []string{"x' OR '1'='1"} }, 0},
+			{"a value that looks like SQL", func(f *accessv1.AccessFilter) { f.BackendEmail = "x' OR '1'='1" }, 0},
 		}
 		for _, tt := range tests {
 			if got := count(tt.mut); got != tt.want {
@@ -431,8 +434,8 @@ func TestClickHouseRecoveryAndConcurrency(t *testing.T) {
 		if err != nil || len(ranked) != 2 || ranked[0].Count != 4 || ranked[1].Count != 2 {
 			t.Fatalf("top nodes = %v, %v", ranked, err)
 		}
-		ts, err := e.store.TimeSeries(ctx, Filter{
-			From: time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC), To: time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)}, BucketHour, time.UTC)
+		ts, err := e.store.MinuteCounts(ctx, Filter{
+			From: time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC), To: time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)})
 		var total uint64
 		for _, b := range ts {
 			total += b.Count
@@ -519,5 +522,150 @@ func TestClickHouseQueryTimeout(t *testing.T) {
 	}
 	if got := wrapErr("test", err); !errors.Is(got, ErrQueryTimeout) {
 		t.Fatalf("ClickHouse timeout was classified as %v", got)
+	}
+}
+
+// Two receivers get different payloads under one id at the same moment, many
+// times over. The claim is the first deliveries record in insertion order, which
+// ClickHouse assigns atomically, so exactly one payload may be stored.
+func TestClickHouseConcurrentConflictingFirstDeliveries(t *testing.T) {
+	e := newCHEnv(t)
+	ctx := context.Background()
+	full := fixtureBatch(t) // 6 events
+	partial := fixtureBatch(t)
+	partial.Streams = partial.Streams[:1] // 4 events, a different payload
+	counts := map[string]int{full.Hash(): fixtureEvents, partial.Hash(): 4}
+
+	const rounds = 60
+	for round := 0; round < rounds; round++ {
+		id := fmt.Sprintf("race-%d", round)
+		a, b := e.ingestor(t, e.store), e.ingestor(t, e.store) // two replicas: no shared in-process lock
+		batches := []Batch{full, partial}
+		ins := []*Ingestor{a, b}
+		if round%2 == 1 {
+			batches[0], batches[1] = batches[1], batches[0]
+		}
+		start := make(chan struct{})
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		for i := range ins {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, errs[i] = ins[i].Ingest(ctx, id, batches[i])
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		winner := -1
+		for i, err := range errs {
+			switch {
+			case err == nil:
+				if winner >= 0 {
+					t.Fatalf("round %d: both payloads were acknowledged", round)
+				}
+				winner = i
+			case connect.CodeOf(err) != connect.CodeAlreadyExists:
+				t.Fatalf("round %d: loser got %v, want AlreadyExists", round, err)
+			}
+		}
+		if winner < 0 {
+			t.Fatalf("round %d: neither payload was acknowledged: %v", round, errs)
+		}
+		var rows uint64
+		if err := e.store.conn.QueryRow(ctx, "SELECT count() FROM "+eventsTable+" WHERE delivery_id = ?", id).Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		if want := counts[batches[winner].Hash()]; rows != uint64(want) {
+			t.Fatalf("round %d: stored %d rows, want only the winner's %d (a conflicting payload was written)", round, rows, want)
+		}
+		// The winner's replay is a duplicate; the loser's payload stays rejected.
+		if res, err := ins[winner].Ingest(ctx, id, batches[winner]); err != nil || !res.Duplicate {
+			t.Fatalf("round %d: winner replay = %+v, %v", round, res, err)
+		}
+		if _, err := ins[1-winner].Ingest(ctx, id, batches[1-winner]); connect.CodeOf(err) != connect.CodeAlreadyExists {
+			t.Fatalf("round %d: loser replay = %v", round, err)
+		}
+	}
+}
+
+// Half-hour DST (Australia/Lord_Howe, 2026-10-04) with real events: local whole
+// hours stay on the hour after the shift, and every event is counted once.
+func TestClickHouseTimeSeriesAcrossHalfHourDST(t *testing.T) {
+	e := newCHEnv(t)
+	srv := testServer(t, e.cfg, e.store)
+	ctx := context.Background()
+	at := func(h, m int) time.Time { return time.Date(2026, 10, 3, h, m, 0, 0, time.UTC) }
+	var events []Event
+	for i, ts := range []time.Time{at(14, 45), at(15, 10), at(15, 45), at(16, 15), at(17, 30)} {
+		events = append(events, Event{
+			NodeID: "hk-1", BackendEmail: "u@x.com", Account: "u@x.com", Domain: "a.example.com", RootDomain: "example.com",
+			EventTime: ts, LokiTime: ts, DeliveryID: "dst", EventSeq: uint32(i),
+		})
+	}
+	if err := e.store.InsertEvents(ctx, events); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.store.InsertEvents(ctx, events); err != nil { // a physical duplicate must not matter
+		t.Fatal(err)
+	}
+
+	q := queryClient(srv, bearer(testQueryToken))
+	from, to := at(14, 0), at(18, 0)
+	r, err := q.GetTimeSeries(ctx, connect.NewRequest(&accessv1.GetTimeSeriesRequest{
+		Filter: rangeFilter(from, to), Bucket: accessv1.Bucket_BUCKET_HOUR, Timezone: "Australia/Lord_Howe"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	var total uint64
+	for _, it := range r.Msg.GetItems() {
+		got = append(got, fmt.Sprintf("%s=%d", it.GetBucketStart().AsTime().Format("15:04"), it.GetRequestCount()))
+		total += it.GetRequestCount()
+	}
+	want := []string{"13:30=0", "14:30=2", "15:30=1", "16:00=1", "17:00=1"}
+	if fmt.Sprint(got) != fmt.Sprint(want) || total != 5 {
+		t.Fatalf("buckets %v (total %d), want %v", got, total, want)
+	}
+
+	// Days in the same zone: one local day (the window sits inside 2026-10-04).
+	r, err = q.GetTimeSeries(ctx, connect.NewRequest(&accessv1.GetTimeSeriesRequest{
+		Filter: rangeFilter(from, to), Bucket: accessv1.Bucket_BUCKET_DAY, Timezone: "Australia/Lord_Howe"}))
+	if err != nil || len(r.Msg.GetItems()) != 1 || r.Msg.GetItems()[0].GetRequestCount() != 5 {
+		t.Fatalf("days = %v, %v", r, err)
+	}
+}
+
+// Opening a store whose deliveries table lacks insertion-order tracking must
+// fail loudly: the idempotency claim depends on it.
+func TestClickHouseSchemaWithoutBlockNumbersIsRejected(t *testing.T) {
+	e := newCHEnv(t)
+	ctx := context.Background()
+	for _, tbl := range []string{deliveriesTable, eventsTable} {
+		if err := e.store.conn.Exec(ctx, "DROP TABLE "+tbl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The events table is fine; the deliveries table is created without the setting.
+	stmts := RenderSchema(90, 7)
+	for _, stmt := range stmts {
+		if strings.Contains(stmt, deliveriesTable) {
+			stmt = strings.Replace(stmt, "SETTINGS enable_block_number_column = 1", "", 1)
+		}
+		if err := e.store.conn.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := e.cfg.Access.ClickHouse
+	cfg.AutoCreateSchema = false
+	store, err := OpenClickHouse(ctx, cfg)
+	if err == nil {
+		_ = store.Close()
+		t.Fatal("expected the schema check to fail")
+	}
+	if !strings.Contains(err.Error(), "enable_block_number_column") {
+		t.Fatalf("unhelpful error: %v", err)
 	}
 }

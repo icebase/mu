@@ -88,19 +88,22 @@ stored. Error responses never contain database errors, raw log lines or tokens.
 
 ### Node mapping
 
-`access.node.label` (default `node_id`) names the trusted stream label. With
-`access.node.map` set, only listed values are accepted and are translated to the
-mapped node id; unknown values and streams without the label are rejected with
-`InvalidArgument`. Without a map the label value is the node id, provided it
-looks like an identifier (`[A-Za-z0-9][A-Za-z0-9._:-]{0,63}`). One batch may
-contain streams of several nodes.
+`access.node.label` (default `node_id`) names the trusted stream label.
+`access.node.map` is **required**: the service refuses to start without at least
+one entry. Only listed label values are accepted and are translated to the mapped
+node id (the mapped ids must look like identifiers,
+`[A-Za-z0-9][A-Za-z0-9._:-]{0,63}`). Unknown values and streams without the
+label are rejected with `InvalidArgument` / `400` by both entry points, so a
+misconfigured or hostile sender cannot create nodes. One batch may contain
+streams of several nodes.
 
 > **Open item (needs a redacted real push).** The loki-gateway (KON-178) and the
 > examples here use the placeholder labels `service=v2ray` and `node_id=<id>`.
 > Confirm the real label that identifies a MU node, and its values, before
-> enabling. `testdata/loki_push.json` is the shared fixture shape
-> (multi-node, `#vless`, IP/no-account/rejected/malformed lines); drop the real
-> sample next to it to verify.
+> enabling. `testdata/loki_push.json` is the shared fixture (multi-node, `#vless`,
+> IP/no-account/rejected/malformed lines); it is used verbatim by the receiver
+> tests and by the Gateway end-to-end run below. Drop the real sample next to it
+> to verify.
 
 ### What is stored
 
@@ -145,8 +148,19 @@ key (so label order in the transport does not matter), entry order, timestamps,
 lines, and duplicate entries. A repeated delivery with the same hash is
 acknowledged again without writing (`duplicate: true`); the same id with another
 hash is `AlreadyExists`/`409`, including while the first attempt is only
-`pending`. When several records exist for an id, the oldest wins (ClickHouse
-server time), so racing receivers agree.
+`pending`.
+
+**Atomic claim across receivers.** The first record written for an id decides
+which payload owns it. "First" is ClickHouse's insertion order, not a clock: the
+deliveries table is created with `enable_block_number_column = 1`, and
+`_block_number` (assigned atomically per insert and kept through merges) orders
+the records of an id. A receiver writes its `pending` record, then reads all
+records of the id ordered by `_block_number`; the payload of the first record
+owns the id and every other payload gets `AlreadyExists`/`409`, so two receivers
+that get *different* payloads for the same id at the same moment cannot both
+store events (the loser never reaches step 2). `OpenClickHouse` verifies the
+setting at startup (also with `auto_create_schema: false`) and refuses to start
+otherwise; apply the shipped DDL rather than a hand-written one.
 
 | Failure | Result of the retry (same id) |
 | --- | --- |
@@ -164,10 +178,10 @@ it stays stable regardless of parse rules. Cost: queries hash two columns per
 matching row; the 31-day window cap bounds this.
 
 Concurrent redelivery of one id inside a receiver is serialized per id; across
-receivers it is safe because of the same distinct counting. The one case not
-fully closed is two *different* payloads racing for the same id on different
-receivers within the same millisecond-scale window — a client bug that can store
-both; do not reuse ids.
+receivers identical payloads are safe because of the distinct counting and
+different payloads are arbitrated by the claim above
+(`TestClickHouseConcurrentConflictingFirstDeliveries` runs two independent
+receivers against real ClickHouse for 60 rounds).
 
 **Retention.** `delivery_retention_days` (default 7) should exceed the
 loki-gateway retry window. The gateway retries a batch with exponential backoff
@@ -180,7 +194,10 @@ gateway queue may hold batches for longer.
 
 **Replicated ClickHouse.** The id lookup must see the previous attempt's records:
 read with `select_sequential_consistency=1` or keep reads and writes on one
-replica. The shipped DDL targets a single node (plain `MergeTree`).
+replica. The shipped DDL targets a single node (plain `MergeTree`); the claim
+relies on `_block_number` being one monotonic sequence per table, which a
+multi-replica or sharded layout would have to reproduce (for example by routing
+one id to one shard).
 
 ## Statistics queries
 
@@ -194,10 +211,11 @@ Common filter (`AccessFilter`):
 | Field | Rule |
 | --- | --- |
 | `from`, `to` | required timestamps, window `[from, to)`, `from < to`, at most 31 days |
-| `node_ids` | optional, ≤ 50 exact node ids (OR) |
+| `node_ids` | optional, ≤ 50 exact node ids (OR); each must be a valid identifier (blank or malformed values are `InvalidArgument`) |
 | `accounts` | optional, ≤ 50, normalized like the stored `account` (OR) |
 | `backend_email` | optional exact raw identifier |
-| `domain` / `root_domain` | optional exact, normalized like the stored values |
+| `domain` | optional exact host, normalized like the stored value |
+| `root_domain` | optional; the input is normalized and reduced to its eTLD+1 like the stored value, so `www.google.com` and `google.com` both select `google.com` (`cdn.example.co.uk` selects `example.co.uk`) |
 
 Different conditions combine with AND. Too many values or an invalid element
 returns `InvalidArgument`.
@@ -213,15 +231,22 @@ returns `InvalidArgument`.
 Details: time series buckets start on local whole hours / local midnight of the
 requested zone (for example `Asia/Kolkata` hours start at `:30` UTC), ascend,
 include empty buckets with count zero, and the first/last bucket only count rows
-inside `[from, to)`. Rankings sort by `request_count` descending, then by key
+inside `[from, to)`. ClickHouse returns minute-level distinct counts and the
+service folds them onto the same Go-computed bucket boundaries it uses for
+zero-filling, so aggregation and filling cannot disagree. This also holds across
+DST transitions, including half-hour shifts (`Australia/Lord_Howe`, 2026-10-04:
+the bucket at the shift is 30 minutes long and later hours stay on the local
+hour); a day bucket follows the local date. Rankings sort by `request_count` descending, then by key
 (`domain` / `account` / `node_id`) ascending. With no data, counts are zero,
 rankings are empty and the series is all zero buckets.
 
 Errors: `InvalidArgument` (bad filter, time zone, limit, enum), `Unauthenticated`,
 `DeadlineExceeded` (query timeout), `Unavailable` (storage). ClickHouse queries
-are parameterized, run under `access.clickhouse.query_timeout` (also sent as
-`max_execution_time`), and responses and logs never include database error
-details or raw log lines.
+are parameterized (including `LIMIT`), run under `access.clickhouse.query_timeout`
+(also sent as `max_execution_time`), and neither responses nor logs include
+database error details or raw log lines: a failed query logs only the RPC name
+and a fixed category (`timeout`, `canceled`, `storage_error`), and an ingest
+storage failure logs only the operation and that category.
 
 ## Configuration
 
@@ -237,7 +262,7 @@ service settings are under `access`.
 | `access.max_body_bytes` | 4 MiB | request body cap (webhook and Connect) |
 | `access.max_streams` / `max_entries` / `max_line_bytes` | 100 / 5000 / 8192 | batch limits (over the first two → 413) |
 | `access.log_timezone` | `UTC` | zone of V2Fly's zone-less timestamps |
-| `access.node.label` / `access.node.map` | `node_id` / none | node mapping |
+| `access.node.label` / `access.node.map` | `node_id` / **required** | node mapping |
 | `access.clickhouse.addr`, `database`, `username`, `password_env`, `secure` | — | connection |
 | `access.clickhouse.dial_timeout` / `write_timeout` / `query_timeout` / `max_open_conns` | 5s / 15s / 20s / 10 | timeouts and pool |
 | `access.clickhouse.auto_create_schema` | `false` | apply the DDL at startup |
@@ -261,7 +286,9 @@ sed -e 's/${EVENT_RETENTION_DAYS}/90/' -e 's/${DELIVERY_RETENTION_DAYS}/7/' \
 
 or set `access.clickhouse.auto_create_schema: true`. Events are partitioned by
 month, ordered by `(toDate(event_time), node_id, account, event_time)` and expire
-by TTL.
+by TTL. The deliveries table needs `SETTINGS enable_block_number_column = 1`
+(ClickHouse ≥ 25.x; it is part of the shipped DDL) for the idempotency claim.
+Retention is limited to 10950 days.
 
 ## Deployment
 
@@ -310,9 +337,38 @@ They cover: fixture → replay with the same id through the webhook and Connect 
 all five RPCs through the generated client (including `UTC` / `Asia/Shanghai` /
 `Asia/Kolkata` bucketing, both `group_by` values, tie ordering, boundaries,
 multi-value and combined filters, SQL-looking values, empty data, timeouts),
-crash/lost-response/restart recovery, two racing receivers, ClickHouse
-unavailable, and a built binary started with a file config and stopped with
-SIGTERM.
+crash/lost-response/restart recovery, two racing receivers with the same and
+with different payloads, the half-hour DST series with real events, `root_domain`
+subdomain filters, a schema without `enable_block_number_column` being rejected,
+ClickHouse unavailable, and a built binary started with a file config and stopped
+with SIGTERM. Without ClickHouse, the unit and transport tests additionally cover
+the strict webhook envelope, identical timestamp limits on both entry points,
+unknown nodes on both entry points, bucket boundaries for many zones, and a
+marker string proving storage errors are not logged.
+
+### Gateway → receiver end-to-end record
+
+Run on 2026-12-03 with the real binaries: loki-gateway
+[PR #2](https://github.com/orvice/loki-gateway/pull/2) (`03ca8ac`, webhook enabled,
+`match: {service: v2ray}`, `node_label: node_id`) in front of a stub Loki and a
+built `mu-access-receiver` backed by ClickHouse 25.8 with
+`access.node.map {hk-1, us-1}` and `log_timezone: UTC`. The shared
+`testdata/loki_push.json` was pushed to the gateway's `/loki/api/v1/push` twice
+(plain JSON, then gzip JSON):
+
+```text
+push json: 204   push gzip json: 204          (gateway fan-out, own Idempotency-Key per push)
+deliveries: 2 ids, each pending -> committed with event_count 6
+GetSummary:    requestCount 12, uniqueDomains 4, uniqueRootDomains 4, uniqueAccounts 3, activeNodes 2
+ListTopNodes:  hk-1 = 8, us-1 = 4
+```
+
+Each of the two pushes stored the fixture's 6 accepted events (12 in total, two
+deliveries), so the gateway transport, authentication, the Loki JSON envelope and
+the receiver agree on the fixture. This does **not** replace confirming the label
+and values with a redacted production push (open item 1). The gateway pins an
+older Butterfly that binds gRPC to a fixed port `:9090`, which was moved for the
+local run only.
 
 ## Open items for integration
 

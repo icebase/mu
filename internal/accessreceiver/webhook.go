@@ -1,6 +1,7 @@
 package accessreceiver
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -135,20 +136,45 @@ func ParseLokiPush(body []byte) (Batch, error) {
 }
 
 func parseLokiValue(v []json.RawMessage) (Entry, error) {
-	const minFields = 2
-	if len(v) < minFields {
-		return Entry{}, errors.New("expected [timestamp, line]")
+	const (
+		minFields = 2 // [timestamp, line]
+		maxFields = 3 // [timestamp, line, structured metadata]
+	)
+	if len(v) < minFields || len(v) > maxFields {
+		return Entry{}, errors.New("expected [timestamp, line] with optional structured metadata")
 	}
-	var tsStr, line string
-	if err := json.Unmarshal(v[0], &tsStr); err != nil {
+	tsStr, ok := jsonString(v[0])
+	if !ok {
 		return Entry{}, errors.New("timestamp must be a string of nanoseconds")
 	}
 	ns, err := strconv.ParseInt(tsStr, 10, 64)
 	if err != nil || ns < 0 {
 		return Entry{}, errors.New("timestamp must be non-negative nanoseconds since the epoch")
 	}
-	if err := json.Unmarshal(v[1], &line); err != nil {
+	line, ok := jsonString(v[1])
+	if !ok {
 		return Entry{}, errors.New("line must be a string")
 	}
+	if len(v) == maxFields && !jsonObject(v[2]) {
+		return Entry{}, errors.New("structured metadata must be an object")
+	}
 	return Entry{TimeNano: ns, Line: line}, nil
+}
+
+// jsonString decodes a JSON string; null, numbers and the rest are not strings.
+func jsonString(raw json.RawMessage) (string, bool) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '"' {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func jsonObject(raw json.RawMessage) bool {
+	raw = bytes.TrimSpace(raw)
+	return len(raw) > 0 && raw[0] == '{' && json.Valid(raw)
 }

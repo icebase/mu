@@ -11,7 +11,12 @@
 --
 -- Idempotency model (the table engines are non-replicated MergeTree):
 --   1. A delivery id first gets a 'pending' record carrying the payload hash.
---   2. The events are inserted as one block.
+--      The record that was inserted FIRST owns the id. "First" is the table's
+--      insertion order (_block_number, persisted by enable_block_number_column):
+--      ClickHouse assigns the block number atomically when the part becomes
+--      visible, so of two racing receivers the later one always sees the earlier
+--      record on its re-read and answers 409 before it writes any event.
+--   2. The events are inserted as one block (only by the owner).
 --   3. A 'committed' record is written; only then is the delivery acknowledged.
 -- A crash or lost response between steps leaves a pending record; the retry
 -- with the same id and payload resumes at step 2, so rows of one delivery can
@@ -61,4 +66,5 @@ CREATE TABLE IF NOT EXISTS v2fly_access_deliveries
 )
 ENGINE = MergeTree
 ORDER BY (delivery_id, recorded_at)
-TTL toDateTime(recorded_at) + INTERVAL ${DELIVERY_RETENTION_DAYS} DAY DELETE;
+TTL toDateTime(recorded_at) + INTERVAL ${DELIVERY_RETENTION_DAYS} DAY DELETE
+SETTINGS enable_block_number_column = 1;

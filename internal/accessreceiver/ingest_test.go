@@ -1,14 +1,21 @@
 package accessreceiver
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/prometheus/client_golang/prometheus"
+
+	accessv1 "github.com/icebase/mu/proto/access/v1"
 )
 
 const fixtureEvents = 6
@@ -240,8 +247,8 @@ func TestIngestValidation(t *testing.T) {
 		{"no entries", "d", batchWith(good), nil, connect.CodeInvalidArgument},
 		{"missing node label", "d", batchWith(map[string]string{"service": "v2ray"}, line), nil, connect.CodeInvalidArgument},
 		{"unsafe node label", "d", batchWith(map[string]string{"node_id": "a b"}, line), nil, connect.CodeInvalidArgument},
-		{"unknown mapped node", "d", batchWith(map[string]string{"node_id": "zz"}, line),
-			func(c *Config) { c.Access.Node.Map = map[string]string{"hk-1": "hk-1"} }, connect.CodeInvalidArgument},
+		{"unknown node", "d", batchWith(map[string]string{"node_id": "zz"}, line), nil, connect.CodeInvalidArgument},
+		{"node label in the wrong case", "d", batchWith(map[string]string{"node_id": "HK-1"}, line), nil, connect.CodeInvalidArgument},
 		{"too many entries", "d", batchWith(good, line, line, line),
 			func(c *Config) { c.Access.MaxEntries = 2 }, connect.CodeResourceExhausted},
 		{"too many streams", "d", Batch{Streams: []Stream{batchWith(good, line).Streams[0], batchWith(good, line).Streams[0]}},
@@ -295,6 +302,7 @@ func TestConfigValidation(t *testing.T) {
 		{"short token", map[string]string{"T_INGEST": "short", "T_QUERY": testQueryToken}, nil},
 		{"same token", map[string]string{"T_INGEST": testIngestToken, "T_QUERY": testIngestToken}, nil},
 		{"missing token", map[string]string{"T_INGEST": testIngestToken}, nil},
+		{"no node map", nil, func(c *Config) { c.Access.Node.Map = nil }},
 		{"no clickhouse", nil, func(c *Config) { c.Access.ClickHouse.Addr = nil }},
 		{"bad timezone", nil, func(c *Config) { c.Access.LogTimezone = "Mars/Base" }},
 		{"bad node map", nil, func(c *Config) { c.Access.Node.Map = map[string]string{"a": "b c"} }},
@@ -307,6 +315,7 @@ func TestConfigValidation(t *testing.T) {
 			}
 			cfg := &Config{Access: Settings{
 				IngestTokenEnv: "T_INGEST", QueryTokenEnv: "T_QUERY",
+				Node:       NodeSettings{Map: map[string]string{"hk-1": "hk-1"}},
 				ClickHouse: ClickHouseSettings{Addr: []string{"x:9000"}},
 			}}
 			if tt.mut != nil {
@@ -348,11 +357,124 @@ func TestRetentionBounds(t *testing.T) {
 	for _, days := range []int{-1, MaxRetentionDays + 1} {
 		cfg := &Config{Access: Settings{
 			IngestTokenEnv: "T_INGEST", QueryTokenEnv: "T_QUERY",
+			Node:       NodeSettings{Map: map[string]string{"hk-1": "hk-1"}},
 			ClickHouse: ClickHouseSettings{Addr: []string{"x:9000"}, EventRetentionDays: days},
 		}}
 		env := map[string]string{"T_INGEST": testIngestToken, "T_QUERY": testQueryToken}
 		if err := cfg.resolve(func(k string) string { return env[k] }); err == nil {
 			t.Errorf("retention %d must be rejected", days)
+		}
+	}
+}
+
+// Both entry points accept exactly the same timestamp range, including the
+// last second below math.MaxInt64 nanoseconds.
+func TestTimestampRangeIsSharedByBothEntryPoints(t *testing.T) {
+	const maxNano int64 = math.MaxInt64
+	sec, nanos := maxNano/int64(time.Second), int32(maxNano%int64(time.Second))
+	tests := []struct {
+		name  string
+		sec   int64
+		nanos int32
+		ok    bool
+	}{
+		{"epoch", 0, 0, true},
+		{"max int64 ns", sec, nanos, true},
+		{"max-1 ns", sec, nanos - 1, true},
+		{"one ns over", sec, nanos + 1, false},
+		{"next second", sec + 1, 0, false},
+		{"first second of the last window", sec - 1, 999_999_999, true},
+		{"negative", -1, 0, false},
+		{"bad nanos", 1, 1_000_000_000, false},
+	}
+	for _, tt := range tests {
+		ns, got := checkLokiTime(tt.sec, tt.nanos)
+		if got != tt.ok {
+			t.Errorf("%s: Connect accepts = %v, want %v", tt.name, got, tt.ok)
+		}
+		if !tt.ok || tt.nanos < 0 || tt.nanos >= 1_000_000_000 {
+			continue
+		}
+		// The webhook parses the same instant from its decimal string.
+		body := []byte(fmt.Sprintf(`{"streams":[{"stream":{"node_id":"n"},"values":[["%d","x"]]}]}`, ns))
+		b, err := ParseLokiPush(body)
+		if err != nil || b.Streams[0].Entries[0].TimeNano != ns {
+			t.Errorf("%s: webhook rejected %d: %v", tt.name, ns, err)
+		}
+	}
+	// One past the int64 range does not parse as a webhook timestamp either.
+	body := []byte(`{"streams":[{"stream":{"node_id":"n"},"values":[["9223372036854775808","x"]]}]}`)
+	if _, err := ParseLokiPush(body); err == nil {
+		t.Error("the webhook must reject 9223372036854775808")
+	}
+}
+
+func TestWebhookEnvelopeStrictness(t *testing.T) {
+	bad := map[string]string{
+		"null line":            `[["1",null]]`,
+		"number line":          `[["1",5]]`,
+		"object line":          `[["1",{}]]`,
+		"null timestamp":       `[[null,"x"]]`,
+		"number timestamp":     `[[1,"x"]]`,
+		"one field":            `[["1"]]`,
+		"empty array":          `[[]]`,
+		"four fields":          `[["1","x",{},{}]]`,
+		"metadata is a string": `[["1","x","meta"]]`,
+		"metadata is an array": `[["1","x",[]]]`,
+		"metadata is null":     `[["1","x",null]]`,
+		"negative timestamp":   `[["-1","x"]]`,
+		"decimal timestamp":    `[["1.5","x"]]`,
+	}
+	for name, values := range bad {
+		body := `{"streams":[{"stream":{"node_id":"n"},"values":` + values + `}]}`
+		if _, err := ParseLokiPush([]byte(body)); err == nil {
+			t.Errorf("%s: expected an invalid envelope", name)
+		} else if connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Errorf("%s: code = %v", name, connect.CodeOf(err))
+		}
+	}
+	good := `{"streams":[{"stream":{"node_id":"n"},"values":[["1","x"],["2","y",{"k":"v"}],["3",""]]}]}`
+	b, err := ParseLokiPush([]byte(good))
+	if err != nil || b.EntryCount() != 3 {
+		t.Fatalf("good envelope: %v", err)
+	}
+}
+
+// Neither logs nor responses may carry the storage error text.
+func TestStorageErrorsAreNotLogged(t *testing.T) {
+	const marker = "SECRET-DB-DETAIL-4711"
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	store := newMemStore()
+	store.err = fmt.Errorf("code: 62, message: Syntax error near %s: %w", marker, ErrStoreUnavailable)
+	store.fail["insert"] = failure{nth: 1, err: errors.New("INSERT failed: " + marker)}
+	cfg := testConfig(t, nil)
+	h := NewHandlers(cfg, store, NewMetrics(prometheus.NewRegistry()))
+
+	// Ingest path.
+	_, err := h.Ingestor.Ingest(context.Background(), "d1", fixtureBatch(t))
+	requireCode(t, err, connect.CodeUnavailable)
+	if strings.Contains(err.Error(), marker) {
+		t.Fatal("ingest response leaked the storage error")
+	}
+	// Query path: unavailable, timeout and cancel flavours.
+	for _, e := range []error{store.err, fmt.Errorf("%w: %s", ErrQueryTimeout, marker), fmt.Errorf("%s: %w", marker, context.DeadlineExceeded)} {
+		store.err = e
+		_, err := h.query.GetSummary(context.Background(), connect.NewRequest(&accessv1.GetSummaryRequest{Filter: filterOf(nil)}))
+		if err == nil || strings.Contains(err.Error(), marker) {
+			t.Fatalf("query response: %v", err)
+		}
+	}
+	out := logs.String()
+	if strings.Contains(out, marker) {
+		t.Fatalf("the storage error text reached the log:\n%s", out)
+	}
+	for _, want := range []string{"rpc=GetSummary", "kind=storage_error", "kind=timeout", "op=\"insert events\""} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log lacks %q:\n%s", want, out)
 		}
 	}
 }

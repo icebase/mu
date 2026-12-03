@@ -32,8 +32,7 @@ type Summary struct {
 	ActiveNodes       uint64
 }
 
-// TimeBucket is a time series bucket as returned by storage: the bucket start
-// and its count. Buckets without data are absent.
+// TimeBucket is a count at a point in time (a minute from MinuteCounts).
 type TimeBucket struct {
 	Start time.Time
 	Count uint64
@@ -76,8 +75,10 @@ type Store interface {
 	InsertEvents(ctx context.Context, events []Event) error
 
 	Summary(ctx context.Context, f Filter) (Summary, error)
-	// TimeSeries returns non-empty buckets in loc.
-	TimeSeries(ctx context.Context, f Filter, bucket Bucket, loc *time.Location) ([]TimeBucket, error)
+	// MinuteCounts returns the de-duplicated event count of every minute that
+	// has data (Start is the minute). Callers fold minutes into buckets with the
+	// same boundaries they use to fill empty buckets, so any time zone works.
+	MinuteCounts(ctx context.Context, f Filter) ([]TimeBucket, error)
 	TopDomains(ctx context.Context, f Filter, group DomainGroup, limit int) ([]Ranked, error)
 	TopAccounts(ctx context.Context, f Filter, limit int) ([]Ranked, error)
 	TopNodes(ctx context.Context, f Filter, limit int) ([]Ranked, error)

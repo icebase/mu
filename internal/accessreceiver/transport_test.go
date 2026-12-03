@@ -116,6 +116,8 @@ func TestConnectIngestAndTokenIsolation(t *testing.T) {
 	requireCode(t, err, connect.CodeAlreadyExists)
 	_, err = c.IngestLokiPush(ctx, ingestRequest("d2", protoStream("", accessLineSample)))
 	requireCode(t, err, connect.CodeInvalidArgument)
+	_, err = c.IngestLokiPush(ctx, ingestRequest("d2", protoStream("zz-unknown", accessLineSample)))
+	requireCode(t, err, connect.CodeInvalidArgument)
 	noTime := &accessv1.LokiStream{Labels: map[string]string{"node_id": "n"}, Entries: []*accessv1.LokiEntry{{Line: accessLineSample}}}
 	_, err = c.IngestLokiPush(ctx, ingestRequest("d3", noTime))
 	requireCode(t, err, connect.CodeInvalidArgument)
@@ -269,6 +271,9 @@ func TestWebhookErrors(t *testing.T) {
 		{"bad value shape", testIngestToken, "i", `{"streams":[{"stream":{"node_id":"n"},"values":[["1"]]}]}`, nil, http.StatusBadRequest},
 		{"bad timestamp", testIngestToken, "i", `{"streams":[{"stream":{"node_id":"n"},"values":[["abc","x"]]}]}`, nil, http.StatusBadRequest},
 		{"numeric timestamp", testIngestToken, "i", `{"streams":[{"stream":{"node_id":"n"},"values":[[1,"x"]]}]}`, nil, http.StatusBadRequest},
+		{"unknown node", testIngestToken, "i", `{"streams":[{"stream":{"node_id":"zz"},"values":[["1","x"]]}]}`, nil, http.StatusBadRequest},
+		{"null log line", testIngestToken, "i", `{"streams":[{"stream":{"node_id":"hk-1"},"values":[["1",null]]}]}`, nil, http.StatusBadRequest},
+		{"extra array field", testIngestToken, "i", `{"streams":[{"stream":{"node_id":"hk-1"},"values":[["1","x",{},{}]]}]}`, nil, http.StatusBadRequest},
 		{"unknown node (no label)", testIngestToken, "i", `{"streams":[{"stream":{"service":"v2ray"},"values":[["1","x"]]}]}`, nil, http.StatusBadRequest},
 		{"body too large", testIngestToken, "i", `{"streams":[{"stream":{"node_id":"n"},"values":[["1","` + strings.Repeat("x", 2048) + `"]]}]}`, nil, http.StatusRequestEntityTooLarge},
 		{"too many entries", testIngestToken, "i", `{"streams":[{"stream":{"node_id":"n"},"values":[["1","a"],["2","b"],["3","c"]]}]}`, nil, http.StatusRequestEntityTooLarge},

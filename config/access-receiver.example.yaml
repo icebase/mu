@@ -32,8 +32,8 @@ access:
   # confirmed against a redacted real push (the loki-gateway uses placeholders).
   node:
     label: node_id
-    # With a map, only listed values are accepted (unknown nodes -> 400).
-    # Without one, the label value itself is the node id.
+    # Required (at least one entry): only listed values are accepted by the
+    # webhook and by Connect; unknown nodes -> 400 / InvalidArgument.
     map:
       hk-1: hk-1
       us-1: us-1

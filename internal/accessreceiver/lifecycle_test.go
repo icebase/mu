@@ -57,6 +57,9 @@ access:
   ingest_token_env: LIFECYCLE_INGEST_TOKEN
   query_token_env: LIFECYCLE_QUERY_TOKEN
   log_timezone: Asia/Shanghai
+  node:
+    map:
+      hk-1: hk-1
   clickhouse:
     addr: [%q]
     database: %s

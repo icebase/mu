@@ -73,9 +73,9 @@ type NodeSettings struct {
 	// Label is the trusted stream label that identifies the node
 	// (default "node_id").
 	Label string `yaml:"label"`
-	// Map is an explicit label value -> node id mapping. When non-empty, a
-	// stream whose label value is not listed is rejected. When empty, the label
-	// value is used as the node id as long as it looks like an identifier.
+	// Map is the explicit label value -> node id mapping (required). A stream
+	// whose label value is not listed is rejected, so an unknown or spoofed
+	// node never reaches storage.
 	Map map[string]string `yaml:"map"`
 }
 
@@ -185,6 +185,9 @@ func (s *Settings) applyDefaults() {
 }
 
 func (n NodeSettings) validate() error {
+	if len(n.Map) == 0 {
+		return errors.New("access.node.map is required: list every trusted label value and its node id")
+	}
 	for value, id := range n.Map {
 		if strings.TrimSpace(value) == "" || !validNodeID(id) {
 			return fmt.Errorf("access.node.map: invalid entry %q -> %q", value, id)
