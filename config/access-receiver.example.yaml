@@ -1,0 +1,53 @@
+# Example configuration for mu-access-receiver.
+#
+# Butterfly Core reads this single document (BUTTERFLY_CONFIG_TYPE=file,
+# BUTTERFLY_CONFIG_FILE_PATH=config/access-receiver.example.yaml). Service
+# settings live under "access"; the core keys (server, log, ...) sit next to it.
+
+server:
+  http:
+    addr: ":8080"      # webhook + Connect handlers (or set $PORT)
+  admin:
+    addr: ":2223"      # /metrics, /healthz, /readyz
+
+log:
+  level: info
+  format: json
+
+access:
+  # Two DIFFERENT bearer tokens, read from the environment (>= 16 bytes each).
+  ingest_token_env: MU_ACCESS_INGEST_TOKEN   # Loki Gateway -> receiver; write only
+  query_token_env: MU_ACCESS_QUERY_TOKEN     # trusted backends -> statistics; read only
+
+  # Request limits.
+  max_body_bytes: 4194304   # 4 MiB
+  max_streams: 100
+  max_entries: 5000
+  max_line_bytes: 8192      # longer lines are skipped as oversize_line
+
+  # V2Fly writes zone-less timestamps; this is the zone of the node log.
+  log_timezone: Asia/Shanghai
+
+  # How a Loki stream maps to a MU node id. The label name and values must be
+  # confirmed against a redacted real push (the loki-gateway uses placeholders).
+  node:
+    label: node_id
+    # Required (at least one entry): only listed values are accepted by the
+    # webhook and by Connect; unknown nodes -> 400 / InvalidArgument.
+    map:
+      hk-1: hk-1
+      us-1: us-1
+
+  clickhouse:
+    addr: ["clickhouse:9000"]
+    database: mu_access
+    username: default
+    password_env: MU_ACCESS_CLICKHOUSE_PASSWORD
+    secure: false
+    dial_timeout: 5s
+    write_timeout: 15s       # one ingest (lookups + inserts)
+    query_timeout: 20s       # one statistics query (also max_execution_time)
+    max_open_conns: 10
+    auto_create_schema: false
+    event_retention_days: 90
+    delivery_retention_days: 7   # must exceed the gateway's longest retry window

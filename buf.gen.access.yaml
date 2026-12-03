@@ -1,0 +1,13 @@
+# Generation template for the access receiver contract (access/v1).
+# Run with: make proto-access
+# (buf generate --template buf.gen.access.yaml --path access)
+version: v2
+plugins:
+  - remote: buf.build/protocolbuffers/go:v1.34.1
+    out: proto
+    opt:
+      - paths=source_relative
+  - remote: buf.build/connectrpc/go:v1.18.1
+    out: proto
+    opt:
+      - paths=source_relative

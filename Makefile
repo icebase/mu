@@ -20,3 +20,17 @@ build: ## build
 .PHONY: build-ss-server
 build-ss-server: ## build the Shadowsocks 2022 multi-user server
 	CGO_ENABLED=0 go build -o $(SS_SERVER_BINARY) -v ./cmd/ss-server
+
+ACCESS_RECEIVER_BINARY=bin/mu-access-receiver
+
+.PHONY: build-access-receiver
+build-access-receiver: ## build the V2Fly access log receiver
+	CGO_ENABLED=0 go build -o $(ACCESS_RECEIVER_BINARY) -v ./cmd/mu-access-receiver
+
+.PHONY: proto-access
+proto-access: ## regenerate the access/v1 Go code (needs buf and network access to buf.build)
+	buf generate --template buf.gen.access.yaml --path access
+
+.PHONY: test-access
+test-access: ## run the access receiver tests; set MU_ACCESS_TEST_CLICKHOUSE_ADDR to include the ClickHouse tests
+	go test -race -count=1 ./internal/accessreceiver/...

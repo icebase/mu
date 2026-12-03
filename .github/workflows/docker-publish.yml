@@ -36,6 +36,10 @@ jobs:
           - name: ss-server
             dockerfile: Dockerfile.ss-server
             image_suffix: "-ss-server"
+          # ghcr.io/<owner>/mu-access-receiver
+          - name: access-receiver
+            dockerfile: Dockerfile.access-receiver
+            image_suffix: "-access-receiver"
     permissions:
       contents: read
       packages: write

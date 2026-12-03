@@ -1,0 +1,64 @@
+{
+  "streams": [
+    {
+      "stream": {
+        "service": "v2ray",
+        "node_id": "hk-1"
+      },
+      "values": [
+        [
+          "1796200000000000001",
+          "2026/12/03 00:00:10.123456 from tcp:1.2.3.4:5555 accepted tcp:www.google.com:443 [vmess-in -> direct] email: u1@loxcloud.com"
+        ],
+        [
+          "1796200000000000002",
+          "2026/12/03 00:00:11.000000 from tcp:1.2.3.4:5556 accepted tcp:WWW.Google.com.:443 [vless-in -> direct] email: U1@LoxCloud.com#vless"
+        ],
+        [
+          "1796200000000000003",
+          "2026/12/03 00:00:12 from tcp:1.2.3.4:5557 accepted tcp:8.8.8.8:53 [vmess-in -> direct] email: u1@loxcloud.com"
+        ],
+        [
+          "1796200000000000004",
+          "2026/12/03 00:00:13 from tcp:1.2.3.4:5558 accepted tcp:example.org:80 [vmess-in -> direct]"
+        ],
+        [
+          "1796200000000000005",
+          "2026/12/03 00:00:14 from tcp:1.2.3.4:5559 rejected  proxy/vmess/encoding: invalid user: VMessAEAD"
+        ],
+        [
+          "1796200000000000006",
+          "not a v2ray log line"
+        ],
+        [
+          "1796200000000000007",
+          "2026/12/03 00:00:15 from tcp:1.2.3.4:5560 accepted tcp:cdn.example.co.uk:443 [vmess-in -> direct] email: u2@loxcloud.com#vmess"
+        ],
+        [
+          "1796200000000000008",
+          "2026/12/03 00:00:15 from tcp:1.2.3.4:5560 accepted tcp:cdn.example.co.uk:443 [vmess-in -> direct] email: u2@loxcloud.com#vmess"
+        ],
+        [
+          "1796200000000000009",
+          "2026/12/03 00:00:16 from tcp:1.2.3.4:5561 accepted tcp:1.2.3.999:80 [vmess-in -> direct] email: u2@loxcloud.com"
+        ]
+      ]
+    },
+    {
+      "stream": {
+        "service": "v2ray",
+        "node_id": "us-1"
+      },
+      "values": [
+        [
+          "1796200000000000010",
+          "2026/12/03 00:30:00 from tcp:5.6.7.8:1000 accepted tcp:a.b.github.io:443 [vless-in -> direct] email: u1@loxcloud.com#vless"
+        ],
+        [
+          "1796200000000000011",
+          "2026/12/03 08:00:00 from tcp:5.6.7.8:1001 accepted tcp:api.example.com:443 [vless-in -> direct] email: u3@loxcloud.com"
+        ]
+      ]
+    }
+  ]
+}
