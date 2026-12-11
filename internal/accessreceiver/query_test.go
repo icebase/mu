@@ -58,8 +58,8 @@ func TestQueryFilterValidation(t *testing.T) {
 		{name: "node with a space", mut: func(f *accessv1.AccessFilter) { f.NodeIds = []string{"hk 1"} }},
 		{name: "node too long", mut: func(f *accessv1.AccessFilter) { f.NodeIds = []string{strings.Repeat("a", 65)} }},
 		{name: "empty node", mut: func(f *accessv1.AccessFilter) { f.NodeIds = []string{"a", ""} }},
-		{name: "50 accounts", mut: func(f *accessv1.AccessFilter) { f.Accounts = many(50) }, ok: true},
-		{name: "51 accounts", mut: func(f *accessv1.AccessFilter) { f.Accounts = many(51) }},
+		{name: "100 accounts", mut: func(f *accessv1.AccessFilter) { f.Accounts = many(100) }, ok: true},
+		{name: "101 accounts", mut: func(f *accessv1.AccessFilter) { f.Accounts = many(101) }},
 		{name: "account only a suffix", mut: func(f *accessv1.AccessFilter) { f.Accounts = []string{"#vless"} }},
 		{name: "bad domain", mut: func(f *accessv1.AccessFilter) { f.Domain = "1.2.3.4" }},
 		{name: "bad root domain", mut: func(f *accessv1.AccessFilter) { f.RootDomain = "a b.com" }},
@@ -266,5 +266,18 @@ func TestFoldMinutesCoversEveryMinute(t *testing.T) {
 				t.Errorf("%s bucket=%d: folded %d of %d minutes", name, bucket, total, len(minutes))
 			}
 		}
+	}
+}
+
+func TestParseFilterMixedAccounts(t *testing.T) {
+	h := strings.Repeat("ab", 28)
+	f, err := parseFilter(filterOf(func(f *accessv1.AccessFilter) {
+		f.Accounts = []string{"U1@X.com#vless", "trojan:" + strings.ToUpper(h), "trojan:" + h}
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Accounts) != 2 || f.Accounts[0] != "u1@x.com" || f.Accounts[1] != "trojan:"+h {
+		t.Errorf("accounts = %v", f.Accounts)
 	}
 }

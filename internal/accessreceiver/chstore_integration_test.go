@@ -669,3 +669,53 @@ func TestClickHouseSchemaWithoutBlockNumbersIsRejected(t *testing.T) {
 		t.Fatalf("unhelpful error: %v", err)
 	}
 }
+
+// V2Fly and Trojan events live in the same table; a joint account filter
+// (V2Fly e-mail + trojan:<sha224>) returns both, and an exact replay does not
+// double count.
+func TestClickHouseMixedV2FlyAndTrojan(t *testing.T) {
+	e := newCHEnv(t)
+	ctx := context.Background()
+	in := e.ingestor(t, e.store)
+	batch := mixedBatch()
+
+	for i := 0; i < 2; i++ { // the second delivery is an exact replay
+		if _, err := in.Ingest(ctx, "mix-1", batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := testServer(t, e.cfg, e.store)
+	q := queryClient(srv, bearer(testQueryToken))
+	from := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+
+	count := func(accounts ...string) uint64 {
+		t.Helper()
+		f := rangeFilter(from, to)
+		f.Accounts = accounts
+		r, err := q.GetSummary(ctx, connect.NewRequest(&accessv1.GetSummaryRequest{Filter: f}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Msg.GetRequestCount()
+	}
+	if got := count(); got != 4 {
+		t.Fatalf("all = %d, want 4", got)
+	}
+	if got := count("trojan:" + trojanHashA); got != 2 {
+		t.Fatalf("trojan A = %d, want 2", got)
+	}
+	if got := count("trojan:" + trojanHashB); got != 1 {
+		t.Fatalf("trojan B = %d, want 1", got)
+	}
+	if got := count("U1@LoxCloud.com#vless"); got != 1 {
+		t.Fatalf("v2fly = %d, want 1", got)
+	}
+	if got := count("u1@loxcloud.com", "trojan:"+trojanHashA, "trojan:"+trojanHashB); got != 4 {
+		t.Fatalf("joint = %d, want 4", got)
+	}
+	top, err := q.ListTopAccounts(ctx, connect.NewRequest(&accessv1.ListTopAccountsRequest{Filter: rangeFilter(from, to)}))
+	if err != nil || len(top.Msg.GetItems()) != 3 || top.Msg.GetItems()[0].GetAccount() != "trojan:"+trojanHashA {
+		t.Fatalf("top accounts = %v, %v", top, err)
+	}
+}

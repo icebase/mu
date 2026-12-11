@@ -18,9 +18,13 @@ import (
 const (
 	MaxQueryWindow  = 31 * 24 * time.Hour
 	MaxFilterValues = 50
-	DefaultTopLimit = 20
-	MaxTopLimit     = 100
-	maxBackendEmail = 320
+	// MaxAccountValues bounds filter.accounts. It is higher than MaxFilterValues
+	// so that one user with several orders can query V2Ray and Trojan account
+	// identifiers together.
+	MaxAccountValues = 100
+	DefaultTopLimit  = 20
+	MaxTopLimit      = 100
+	maxBackendEmail  = 320
 )
 
 // QueryHandler implements V2FlyAccessQueryService.
@@ -310,8 +314,8 @@ func parseNodeIDs(in []string) ([]string, error) {
 }
 
 func parseAccounts(in []string) ([]string, error) {
-	if len(in) > MaxFilterValues {
-		return nil, invalid("filter.accounts has more than %d values", MaxFilterValues)
+	if len(in) > MaxAccountValues {
+		return nil, invalid("filter.accounts has more than %d values", MaxAccountValues)
 	}
 	return dedupe(in, func(v string) (string, bool) {
 		n := NormalizeAccount(v)

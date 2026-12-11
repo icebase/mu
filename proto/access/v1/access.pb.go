@@ -359,8 +359,9 @@ type AccessFilter struct {
 	To *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=to,proto3" json:"to,omitempty"`
 	// Exact node ids (at most 50). Empty means all nodes.
 	NodeIds []string `protobuf:"bytes,3,rep,name=node_ids,json=nodeIds,proto3" json:"node_ids,omitempty"`
-	// Protocol-suffix-free accounts (at most 50). Values are normalized like
-	// the stored `account` (suffix after '#' removed, lower-cased).
+	// Protocol-suffix-free accounts (at most 100). Values are normalized like
+	// the stored `account` (suffix after '#' removed, lower-cased). Trojan
+	// accounts are `trojan:<sha224>` and can be mixed with V2Fly e-mail accounts.
 	Accounts []string `protobuf:"bytes,4,rep,name=accounts,proto3" json:"accounts,omitempty"`
 	// Exact raw account identifier including any '#vless' style suffix.
 	BackendEmail string `protobuf:"bytes,5,opt,name=backend_email,json=backendEmail,proto3" json:"backend_email,omitempty"`
