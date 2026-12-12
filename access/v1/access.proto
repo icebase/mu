@@ -72,8 +72,9 @@ message AccessFilter {
   google.protobuf.Timestamp to = 2;
   // Exact node ids (at most 50). Empty means all nodes.
   repeated string node_ids = 3;
-  // Protocol-suffix-free accounts (at most 50). Values are normalized like
-  // the stored `account` (suffix after '#' removed, lower-cased).
+  // Protocol-suffix-free accounts (at most 100). Values are normalized like
+  // the stored `account` (suffix after '#' removed, lower-cased). Trojan
+  // accounts are `trojan:<sha224>` and can be mixed with V2Fly e-mail accounts.
   repeated string accounts = 4;
   // Exact raw account identifier including any '#vless' style suffix.
   string backend_email = 5;

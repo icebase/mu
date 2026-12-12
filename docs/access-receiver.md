@@ -3,7 +3,7 @@
 `mu-access-receiver` is a standalone service (`cmd/mu-access-receiver`) built on
 [Butterfly Core](https://butterfly.orx.me/core). It
 
-1. receives V2Fly access-log batches forwarded by the Loki Gateway,
+1. receives V2Fly and Trojan access-log batches forwarded by the Loki Gateway,
 2. stores one event per accepted hostname access in ClickHouse, and
 3. serves statistics over ConnectRPC.
 
@@ -86,6 +86,47 @@ and persistence.
 A delivery is acknowledged only after every event row and the commit record are
 stored. Error responses never contain database errors, raw log lines or tokens.
 
+### Trojan access logs
+
+Streams whose `compose_service` label is `trojan` or `trajon` (both spellings
+exist in production; matching is case-insensitive) are parsed as Trojan logs.
+Every other stream, including streams without the label, keeps using the V2Fly
+parser, so existing V2Fly ingest is unchanged. The production Loki labels of
+the Trojan containers are `type="mu"`, `source="stdout"`, `nodes="<node>"` and
+`compose_service`; `access.node.label` must name the label that carries the node
+(for example `nodes`) and `access.node.map` must list its values. A batch can mix
+V2Fly and Trojan streams.
+
+Only the line written when an authenticated connection closes is an access
+record. Two formats are accepted:
+
+```text
+[INFO]  2026/12/11 15:51:27 user <sha224> from <client_ip:port> tunneling to <host:port> closed sent: 44.07 KiB recv: 107.81 KiB
+time=2026-12-11T15:47:04.393Z level=INFO msg="user connection closed" user=<sha224> remote=<client_ip:port> target=<host:port> sent="127 B" recv="86 B"
+```
+
+* The legacy text time has no zone and is interpreted in `access.log_timezone`;
+  the `slog` time is RFC 3339. Both are stored as UTC.
+* `target` goes through the same hostname rules as V2Fly: IP targets are skipped
+  as `ip_destination`, invalid names as `invalid_domain`; `domain` and
+  `root_domain` (eTLD+1) are stored.
+* `user` must be a 56-character hexadecimal SHA224 digest (case-insensitive,
+  stored lower-case), otherwise the line is skipped as `invalid_user`. No lookup
+  against a business database is needed: `account = backend_email =
+  "trojan:<sha224>"`. The `trojan:` prefix keeps Trojan accounts disjoint from
+  V2Fly e-mail accounts, and `trojan:<sha224>` passes through the
+  account filter normalization unchanged.
+* All other Trojan lines (`tcp connection accepted`, `tls connection accepted`,
+  `tls handshake failed`, `connection with invalid trojan header`,
+  `redirecting connection`, `redirection done`, legacy lines without `closed`)
+  are skipped as `ignored`; text that is not a Trojan log at all is `malformed`.
+
+**Same metric as V2Fly.** Trojan stores the number of distinct access requests
+only. `sent`/`recv` byte counts are parsed away and never stored; exact traffic
+accounting stays with the MU gRPC Stats API. Trojan and V2Fly events share
+tables, idempotency and queries, so one `AccessFilter` can combine both kinds of
+accounts, e.g. `accounts: ["<uuid>@loxcloud.com", "trojan:<sha224>"]`.
+
 ### Node mapping
 
 `access.node.label` (default `node_id`) names the trusted stream label.
@@ -107,7 +148,8 @@ streams of several nodes.
 
 ### What is stored
 
-Only V2Fly lines with status `accepted` and a **hostname** target are stored.
+Only V2Fly lines with status `accepted` and a **hostname** target, and Trojan
+`user connection closed` records with a hostname target, are stored.
 Parsed fields:
 
 | Column | Meaning |
@@ -126,7 +168,8 @@ Plain access logs carry no byte counts, so v1 reports request counts only.
 Skipped lines are counted by reason in `IngestLokiPushResponse.skipped_events`
 and in the `mu_access_events_skipped_total{reason}` metric: `ip_destination`,
 `no_account`, `rejected`, `malformed`, `invalid_domain` (including all-numeric
-top-level labels such as `1.2.3.999`), `oversize_line`.
+top-level labels such as `1.2.3.999`), `oversize_line`; Trojan adds `invalid_user` and
+`ignored`.
 
 The `account` convention for callers: the backend that knows a user or order UUID
 converts it to the e-mail the node uses (for example `<uuid>@loxcloud.com`) and
@@ -212,7 +255,7 @@ Common filter (`AccessFilter`):
 | --- | --- |
 | `from`, `to` | required timestamps, window `[from, to)`, `from < to`, at most 31 days |
 | `node_ids` | optional, ≤ 50 exact node ids (OR); each must be a valid identifier (blank or malformed values are `InvalidArgument`) |
-| `accounts` | optional, ≤ 50, normalized like the stored `account` (OR) |
+| `accounts` | optional, ≤ 100 (V2Fly e-mails and `trojan:<sha224>` together), normalized like the stored `account` (OR) |
 | `backend_email` | optional exact raw identifier |
 | `domain` | optional exact host, normalized like the stored value |
 | `root_domain` | optional; the input is normalized and reduced to its eTLD+1 like the stored value, so `www.google.com` and `google.com` both select `google.com` (`cdn.example.co.uk` selects `example.co.uk`) |

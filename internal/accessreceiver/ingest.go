@@ -205,7 +205,7 @@ func (in *Ingestor) buildEvents(deliveryID string, b Batch, nodes []string) ([]E
 				skipped[SkipOversizeLine]++
 				continue
 			}
-			p, reason := ParseAccessLine(e.Line, in.loc)
+			p, reason := ParseStreamLine(s, e.Line, in.loc)
 			if reason != "" {
 				skipped[reason]++
 				continue
