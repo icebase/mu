@@ -376,6 +376,39 @@ Xray is not supported. Users are the same `GetUsers` snapshot and the same UUID 
   deletion captures a final available snapshot before removal; V2Ray late traffic on surviving counters
   is collected using remembered identities. Do not prune this history while old sessions can still run.
 
+### Restarts and lost state
+
+Trojan-Go and V2Ray keep MU-managed users and traffic counters in memory only; MU keeps its own progress in
+the state file.
+
+- **MU restarts:** backend users keep working. The first sync runs immediately and applies pending changes,
+  including a UUID change interrupted by the restart.
+- **A backend restarts:** its users cannot connect until the next sync (about 60 seconds) reinstalls them.
+  Traffic since the last collection is lost.
+- **Both restart:** start the backends first; otherwise the first sync fails and is retried in the next cycle.
+- **The state file is lost** (for example, the container is recreated without a volume): current users are
+  reinstalled from the MU API, but traffic not yet uploaded is lost. V2Ray cannot list its users, so a user
+  already deleted from MU may stay authorized, and a UUID moving between users at that moment may leave its new
+  holder unable to connect. To recover, restart V2Ray with an empty user list, then restart MU. Trojan-Go
+  lists its users, so its credentials are reconciled without the state file.
+
+### Verifying a UUID change
+
+A UUID change applies to new connections after the next sync; established connections are not closed.
+
+1. Change the UUID of a test user and wait about two minutes.
+2. Look for `user credential replaced` with the `protocol` and `user_id` in the MU log. UUIDs are never logged.
+   The line can be missing for Trojan if the new UUID was only installed by a retry in a later sync.
+3. Check that `user sync failed` is not logged and `mu_user_sync_total{status="failure"}` does not increase.
+   `UUID is still held by another user` means the previous holder could not be removed yet; it is retried.
+4. Disconnect and reconnect: the new UUID must work and the old one must be rejected.
+
+To test a swap between two users, change both UUIDs in one database transaction. A snapshot with duplicate
+UUIDs is rejected as a whole, which delays changes for every Trojan and V2Ray user.
+
+If users lost access through a UUID handoff before the fix in #16, restart the affected V2Ray instance or change
+their UUID again; upgrading alone does not repair them.
+
 ### Traffic delivery guarantees and limits
 
 Traffic is read without resetting backend counters. Deltas are queued before upload and retried after

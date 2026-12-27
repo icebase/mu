@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	pb "github.com/icebase/mu/proto/v1"
@@ -28,6 +29,11 @@ type UserSync interface {
 	Sync(context.Context, []*pb.User) error
 	GetTraffic(context.Context, []*pb.User) ([]*pb.UserTrafficLog, error)
 	Name() string
+}
+
+// logCredentialReplaced records a completed UUID change. UUIDs are credentials and must not be logged.
+func logCredentialReplaced(protocol string, userID int64) {
+	slog.Info("user credential replaced", "protocol", protocol, "user_id", userID)
 }
 
 func desiredUsers(users []*pb.User, protocol string) (map[string]managedUser, map[string]managedUser, error) {

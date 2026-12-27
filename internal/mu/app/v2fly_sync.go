@@ -203,6 +203,7 @@ func (v *v2flySync) Sync(ctx context.Context, users []*pb.User) error {
 			continue
 		}
 		applied[id] = user
+		v.logReplacement(previous.Users, id, user)
 	}
 	tracing.SetAttributes(ctx,
 		attribute.Int("sync.users_desired", len(all)), attribute.Int("sync.users_enabled", len(enabled)),
@@ -213,6 +214,13 @@ func (v *v2flySync) Sync(ctx context.Context, users []*pb.User) error {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+// logReplacement reports a user whose last acknowledged UUID differs from the one just installed.
+func (v *v2flySync) logReplacement(previous map[string]managedUser, id string, user managedUser) {
+	if old, exists := previous[id]; exists && uuidKey(old.UUID) != uuidKey(user.UUID) {
+		logCredentialReplaced(v.Name(), user.ID)
+	}
 }
 
 // changingHolders maps each UUID to the known identities that may still have it installed although they
