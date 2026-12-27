@@ -411,7 +411,8 @@ assigned a reliable MU user ID.
 5. Pre-existing V2Ray accounts with unknown applied configuration are replaced once to establish the
    desired credentials/policy. This can create a brief authentication gap; plan the initial migration
    accordingly. Subsequent unchanged syncs do not remove/recreate the user. Credentials, email, level,
-   and alter ID changes are reconciled explicitly. This API cannot verify the credentials of an
+   and alter ID changes are reconciled explicitly. When a UUID moves between users, its previous holder
+   is revoked first; if that fails, the new holder is left unchanged and retried on the next sync. This API cannot verify the credentials of an
    existing remote email; external modifications under the same email are unsupported. Keep MU the
    sole controller and preserve the clean-start configuration requirement above.
 6. Preserve the volume across upgrades and restore state together with the matching node/backend
