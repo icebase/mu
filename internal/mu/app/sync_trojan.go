@@ -73,6 +73,9 @@ func (t *trojanSync) Sync(ctx context.Context, users []*pb.User) error {
 		return err
 	}
 	var errs []error
+	data := t.state.snapshot()
+	known := backend(&data, t.key).Users
+	revoked := make(map[int64]bool)
 	removed := make([]string, 0, len(present))
 	for id := range present {
 		if _, keep := enabled[id]; keep {
@@ -85,6 +88,9 @@ func (t *trojanSync) Sync(ctx context.Context, users []*pb.User) error {
 			continue
 		}
 		removed = append(removed, id)
+		if user, exists := known[id]; exists {
+			revoked[user.ID] = true
+		}
 	}
 	applied := make(map[string]managedUser)
 	for id, user := range enabled {
@@ -94,6 +100,10 @@ func (t *trojanSync) Sync(ctx context.Context, users []*pb.User) error {
 			if err != nil {
 				errs = append(errs, fmt.Errorf("add Trojan user ID %d: %w", user.ID, err))
 				continue
+			}
+			// A new hash for a user whose previous hash was just revoked is a UUID change.
+			if revoked[user.ID] {
+				logCredentialReplaced(t.Name(), user.ID)
 			}
 		}
 		applied[id] = user

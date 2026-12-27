@@ -1,8 +1,10 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"net"
 	"strings"
 	"sync"
@@ -161,12 +163,42 @@ func assertOwners(t *testing.T, backend *rotationBackend, want map[string]string
 	}
 }
 
+// captureLogs redirects the default logger for the duration of the test.
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var logs bytes.Buffer
+	original := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(original) })
+	return &logs
+}
+
+func assertReplacementLogs(t *testing.T, logs *bytes.Buffer, protocol string, userIDs ...int64) {
+	t.Helper()
+	output := logs.String()
+	if got := strings.Count(output, "user credential replaced"); got != len(userIDs) {
+		t.Errorf("replacement logs = %d, want %d:\n%s", got, len(userIDs), output)
+	}
+	for _, id := range userIDs {
+		if !strings.Contains(output, fmt.Sprintf("protocol=%s user_id=%d\n", protocol, id)) {
+			t.Errorf("missing replacement log for user %d:\n%s", id, output)
+		}
+	}
+	for _, secret := range []string{rotationX, rotationY, rotationZ} {
+		if strings.Contains(output, secret) {
+			t.Error("a UUID was written to the log")
+		}
+	}
+}
+
 func TestV2RayUUIDSwapKeepsBothUsersAuthorized(t *testing.T) {
 	forEachRotationBackend(t, func(t *testing.T, syncer *v2flySync, backend *rotationBackend) {
 		ctx := context.Background()
+		logs := captureLogs(t)
 		if err := syncer.Sync(ctx, []*pb.User{rotationUser(1, "a@x", rotationX), rotationUser(2, "b@x", rotationY)}); err != nil {
 			t.Fatal(err)
 		}
+		assertReplacementLogs(t, logs, syncer.Name())
 		backend.mu.Lock()
 		backend.removes = 0
 		backend.mu.Unlock()
@@ -178,6 +210,8 @@ func TestV2RayUUIDSwapKeepsBothUsersAuthorized(t *testing.T) {
 			}
 			assertOwners(t, backend, map[string]string{rotationY: "a@x", rotationX: "b@x"})
 		}
+		// Logged once per rotated user, not again by the unchanged second sync.
+		assertReplacementLogs(t, logs, syncer.Name(), 1, 2)
 		backend.mu.Lock()
 		defer backend.mu.Unlock()
 		if backend.removes != 2 {
@@ -217,6 +251,7 @@ func TestTrojanUUIDRotationReplacesCredentialAndBillsBothToSameUser(t *testing.T
 	syncer, auth := realTrojanForReview(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	logs := captureLogs(t)
 	if err := syncer.Sync(ctx, []*pb.User{rotationUser(1, "a@x", rotationX)}); err != nil {
 		t.Fatal(err)
 	}
@@ -225,11 +260,13 @@ func TestTrojanUUIDRotationReplacesCredentialAndBillsBothToSameUser(t *testing.T
 		t.Fatal("initial credential was not installed")
 	}
 	old.AddTraffic(0, 100)
+	assertReplacementLogs(t, logs, protocolTrojan)
 
 	next := []*pb.User{rotationUser(1, "a@x", rotationY)}
 	if err := syncer.Sync(ctx, next); err != nil {
 		t.Fatal(err)
 	}
+	assertReplacementLogs(t, logs, protocolTrojan, 1)
 	if valid, _ := auth.AuthUser(common.SHA224String(rotationX)); valid {
 		t.Error("old UUID is still authorized")
 	}
@@ -246,8 +283,8 @@ func TestTrojanUUIDRotationReplacesCredentialAndBillsBothToSameUser(t *testing.T
 		t.Errorf("final traffic misattributed: %v", log)
 	}
 	current.AddTraffic(0, 5)
-	logs, err := syncer.GetTraffic(ctx, next)
-	if err != nil || len(logs) != 1 || logs[0].UserId != 1 || logs[0].Uuid != rotationY || logs[0].U+logs[0].D != 5 {
-		t.Errorf("new credential traffic misattributed: %v, %v", logs, err)
+	traffic, err := syncer.GetTraffic(ctx, next)
+	if err != nil || len(traffic) != 1 || traffic[0].UserId != 1 || traffic[0].Uuid != rotationY || traffic[0].U+traffic[0].D != 5 {
+		t.Errorf("new credential traffic misattributed: %v, %v", traffic, err)
 	}
 }
