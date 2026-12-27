@@ -12,6 +12,7 @@ import (
 	"github.com/icebase/mu/internal/mu/app/tracing"
 	"github.com/icebase/mu/pkg/v2fly"
 	pb "github.com/icebase/mu/proto/v1"
+	"github.com/v2fly/v2ray-core/v5/common/uuid"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -147,30 +148,52 @@ func (v *v2flySync) Sync(ctx context.Context, users []*pb.User) error {
 		return err
 	}
 	removed := make([]string, 0, len(known))
-	for id, user := range known {
-		if _, keep := enabled[id]; keep {
-			continue
+	attempted := make(map[string]bool)
+	// remove revokes an identity at most once per sync, so a holder revoked early is not removed again
+	// after its new credential has been installed.
+	remove := func(id string) bool {
+		if ok, done := attempted[id]; done {
+			return ok
 		}
-		err := v.manager.RemoveUser(ctx, user.v2User())
+		err := v.manager.RemoveUser(ctx, known[id].v2User())
 		metrics.ObserveBackendUserOperation(v.Name(), operationRemove, err)
+		attempted[id] = err == nil
 		if err != nil {
 			errs = append(errs, err)
-			continue
+			return false
 		}
 		removed = append(removed, id)
+		return true
+	}
+	for id := range known {
+		if _, keep := enabled[id]; !keep {
+			remove(id)
+		}
+	}
+	holders := changingHolders(known, enabled)
+	// V2Ray indexes credentials by UUID: removing a previous holder also deletes the credential of a
+	// user that has already taken the UUID over. Every other holder must be revoked first.
+	release := func(id string, user managedUser) bool {
+		released := true
+		for _, holder := range holders[uuidKey(user.UUID)] {
+			if holder != id && !remove(holder) {
+				released = false
+			}
+		}
+		return released
 	}
 	applied := make(map[string]managedUser)
 	for id, user := range enabled {
 		old, exists := previous.Applied[id]
 		// Add is not an update. Replace unknown/changed configurations once; persist the applied identity.
 		if !exists || !sameV2Account(old, user) {
-			err := v.manager.RemoveUser(ctx, user.v2User())
-			metrics.ObserveBackendUserOperation(v.Name(), operationRemove, err)
-			if err != nil {
-				errs = append(errs, err)
+			if !release(id, user) {
+				errs = append(errs, fmt.Errorf("replace V2Ray user ID %d: UUID is still held by another user", user.ID))
 				continue
 			}
-			removed = append(removed, id)
+			if !remove(id) {
+				continue
+			}
 		}
 		// Idempotent Add also restores users after a backend restart, regardless of traffic-counter existence.
 		_, err := v.manager.AddUser(ctx, user.v2User())
@@ -190,6 +213,28 @@ func (v *v2flySync) Sync(ctx context.Context, users []*pb.User) error {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+// changingHolders maps each UUID to the known identities that may still have it installed although they
+// are being revoked or moved to another UUID.
+func changingHolders(known, enabled map[string]managedUser) map[string][]string {
+	holders := make(map[string][]string)
+	for id, user := range known {
+		key := uuidKey(user.UUID)
+		if desired, keep := enabled[id]; !keep || key != uuidKey(desired.UUID) {
+			holders[key] = append(holders[key], id)
+		}
+	}
+	return holders
+}
+
+// uuidKey normalizes equivalent UUID spellings, which are one credential to V2Ray.
+func uuidKey(value string) string {
+	parsed, err := uuid.ParseString(value)
+	if err != nil {
+		return value
+	}
+	return parsed.String()
 }
 func sameV2Account(a, b managedUser) bool {
 	return a.UUID == b.UUID && a.Email == b.Email && a.Level == b.Level && a.AlterID == b.AlterID
